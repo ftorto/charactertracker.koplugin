@@ -2337,7 +2337,7 @@ end
 --- Returns a handle with refresh() and close().
 -- Object-bound menus may reacquire stable IDs after a same-graph import/fusion,
 -- but must close BEFORE rebuilding against a different dataset's local IDs.
-function CharacterTracker:showMenu(title, build_items, on_close, object_bound)
+function CharacterTracker:showMenu(title, build_items, on_close, object_bound, custom_title_bar)
     local menu_container
     local menu
     local closed = false
@@ -2351,6 +2351,7 @@ function CharacterTracker:showMenu(title, build_items, on_close, object_bound)
 
     menu = Menu:new{
         title = getTitle(),
+        custom_title_bar = custom_title_bar,
         item_table = build_items(),
         is_borderless = true,
         is_popout = false,
@@ -2391,14 +2392,71 @@ function CharacterTracker:onShowCharacterList()
 end
 
 function CharacterTracker:showCharacterList()
-    if not self.characters or #self.characters == 0 then
-        UIManager:show(InfoMessage:new{
-            text = _("No objects tracked yet.\n\nTo add a character, select text in the book and tap 'Character' in the highlight menu. You can also add characters, locations, and factions from the Tools menu."),
-        })
-        return
+    local ButtonTable = require("ui/widget/buttontable")
+    local TitleBar = require("ui/widget/titlebar")
+    local VerticalGroup = require("ui/widget/verticalgroup")
+    local active_type = "character"
+    local handle
+    local closed = false
+    local tab_specs = {
+        { key = "character", label = _("Characters"), empty = _("No characters tracked yet.") },
+        { key = "location", label = _("Locations"), empty = _("No locations tracked yet.") },
+        { key = "faction", label = _("Factions"), empty = _("No factions tracked yet.") },
+    }
+    local row = {}
+    local function getTitle()
+        for _i, spec in ipairs(tab_specs) do
+            if active_type == spec.key then return _("Objects") .. " - " .. spec.label end
+        end
     end
-
-    return self:showMenu(_("Objects"), function() return self:buildCharacterListItems() end)
+    local title_bar = TitleBar:new{
+        width = Screen:getWidth(),
+        fullscreen = true,
+        title = getTitle(),
+        close_callback = function() if handle then handle.close() end end,
+    }
+    for _i, spec in ipairs(tab_specs) do
+        local kind = spec.key
+        row[#row + 1] = {
+            text = spec.label,
+            enabled_func = function() return active_type ~= kind end,
+            callback = function()
+                if not handle or closed then return end
+                active_type = kind
+                handle.refresh()
+            end,
+        }
+    end
+    local tabs = ButtonTable:new{ width = Screen:getWidth(), buttons = { row } }
+    -- Menu's custom header participates in both sizing and keyboard focus.
+    -- Keep native title/close controls, followed by a row of text-only tabs.
+    local header = VerticalGroup:new{ title_bar, tabs }
+    function header:getHeight() return self:getSize().h end
+    function header:setTitle(title, no_refresh) title_bar:setTitle(title, no_refresh) end
+    function header:generateVerticalLayout()
+        local layout = title_bar:generateVerticalLayout()
+        for _i, buttons in ipairs(tabs.buttons_layout) do
+            for _j, tab in ipairs(buttons) do layout[#layout + 1] = { tab } end
+        end
+        return layout
+    end
+    handle = self:showMenu(getTitle, function()
+        local items = {}
+        for _i, item in ipairs(self:buildCharacterListItems()) do
+            if getEntityType(item.character) == active_type then items[#items + 1] = item end
+        end
+        if #items == 0 then
+            for _i, spec in ipairs(tab_specs) do
+                if active_type == spec.key then
+                    items[1] = { text = spec.empty, enabled = false }
+                    break
+                end
+            end
+        end
+        return items
+    end, function() closed = true end, false, header)
+    handle.tabs = tabs
+    return handle
 end
 
 function CharacterTracker:buildCharacterListItems()

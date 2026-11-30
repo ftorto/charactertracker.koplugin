@@ -33,6 +33,57 @@ local function count(t)
 end
 
 -- Missing registry notifications leave already-open real lists/sheets stale.
+test("UI object list has three text tabs with sorted type-only rows", function()
+    local a, z = entity("a", "Alpha"), entity("z", "Zulu")
+    local l, f = entity("l", "Castle", "location"), entity("f", "Guild", "faction")
+    local t = tracker({ z, f, l, a })
+    local handle = t:showCharacterList()
+    local tabs = handle.tabs.buttons[1]
+    eq(#tabs, 3)
+    eq(tabs[1].text, "Characters"); eq(tabs[2].text, "Locations"); eq(tabs[3].text, "Factions")
+    eq(handle.menu.custom_title_bar[2], handle.tabs)
+    assert(handle.menu.custom_title_bar:getHeight() >= handle.tabs:getSize().h)
+    eq(#handle.menu.custom_title_bar:generateVerticalLayout(), 3)
+    eq(#handle.menu.item_table, 2)
+    eq(handle.menu.item_table[1].character, a); eq(handle.menu.item_table[2].character, z)
+    for i, object in ipairs({ a, l, f }) do
+        tabs[i].callback()
+        eq(tabs[i].enabled_func(), false)
+        if i > 1 then eq(#handle.menu.item_table, 1); eq(handle.menu.item_table[1].character, object) end
+    end
+    handle.menu.item_table[1].callback(); eq(last().title, "Guild (Faction)")
+    tabs[1].callback(); eq(#handle.menu.item_table, 2)
+    eq(#t.characters, 4)
+end)
+
+test("UI empty object tabs stay selectable and refresh after additions", function()
+    local t = tracker({})
+    local handle = t:showCharacterList()
+    for _, tab in ipairs(handle.tabs.buttons[1]) do
+        tab.callback()
+        eq(#handle.menu.item_table, 1)
+        eq(handle.menu.item_table[1].enabled, false)
+        eq(handle.menu.item_table[1].callback, nil)
+        assert(handle.menu.item_table[1].text:find("No ", 1, true))
+    end
+    t:addEntity("Guild", nil, "faction")
+    eq(handle.menu.item_table[1].character.name, "Guild")
+    handle.close()
+    local title = handle.menu.title
+    handle.tabs.buttons[1][1].callback()
+    eq(handle.menu.title, title); eq(count(t), 0)
+end)
+
+test("UI object tabs retain independent selections across open lists", function()
+    local t = tracker({ entity("a", "A"), entity("l", "L", "location") })
+    local first, second = t:showCharacterList(), t:showCharacterList()
+    first.tabs.buttons[1][2].callback()
+    eq(first.menu.item_table[1].character.id, "l")
+    eq(second.menu.item_table[1].character.id, "a")
+    eq(count(t), 2)
+    first.close(); second.close(); eq(count(t), 0)
+end)
+
 test("UI object nature uses text in sheets lists relationships and pickers", function()
     local a, b, c = entity("a", "Alice"), entity("b", "Castle", "location"),
         entity("c", "Guild", "faction")
@@ -87,11 +138,15 @@ end)
 test("UI Nature cycles in one tap and refreshes despite failed save", function()
     local a = entity("a", "Alpha")
     local t = tracker({ a }, true)
-    t:showCharacterList(); local list = menu()
+    local handle = t:showCharacterList(); local list = menu()
     t:showCharacterDetail(a); local sheet = last()
     for _, kind in ipairs({ "location", "faction", "character" }) do
         button(sheet, "Nature")()
-        eq(a.entity_type, kind); eq(list.item_table[1].character.entity_type, kind)
+        eq(a.entity_type, kind)
+        eq(list.item_table[1].character, nil)
+        local tab_index = kind == "location" and 2 or kind == "faction" and 3 or 1
+        handle.tabs.buttons[1][tab_index].callback()
+        eq(list.item_table[1].character.entity_type, kind)
         local label = kind == "location" and "Location" or kind == "faction" and "Faction" or "Character"
         eq(sheet.title, "Alpha (" .. label .. ")")
         eq(list.item_table[1].mandatory, label)
@@ -112,7 +167,7 @@ test("UI Merge picker filters sorts confirms and refreshes detached dirty graph"
     eq(picker.item_table[2].text, "Zulu"); picker.item_table[2].callback()
     local confirm = last(); assert(confirm.text:find("Keeper", 1, true)); assert(confirm.text:find("Zulu", 1, true))
     eq(#t.characters, 4); confirm.ok_callback()
-    eq(#t.characters, 3); eq(#list.item_table, 3); eq(absorbed_sheet.closed, true)
+    eq(#t.characters, 3); eq(#list.item_table, 2); eq(absorbed_sheet.closed, true)
     assert(sheet.text:find("Zulu", 1, true)); eq(t._dirty, true)
     button(sheet, "★ Rate")(); button(last(), "★★★★★")()
     eq(t:getCharacterByName("Keeper").rating, 5); eq(a.rating, 0)

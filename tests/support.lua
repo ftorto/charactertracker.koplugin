@@ -27,6 +27,13 @@ function widget:new(value) return setmetatable(value or {}, { __index = self }) 
 function widget:getInputText() return self.input end
 function widget:getFields() return self.fields_value end
 function widget:onShowKeyboard() end
+function widget:getSize()
+    local height = self.height or 0
+    for _, child in ipairs(self) do height = height + child:getSize().h end
+    return { w = self.width or 600, h = height }
+end
+function widget:setTitle(title) self.title = title end
+function widget:generateVerticalLayout() return {} end
 function widget:reinit() self.reinits = (self.reinits or 0) + 1 end
 function widget:switchItemTable(title, items)
     assert(not self.closed, "cannot rebuild a closed native menu")
@@ -39,8 +46,18 @@ end
 package.preload["ui/widget/container/widgetcontainer"] = function() return widget end
 for _, module in ipairs({ "ui/widget/buttondialog", "ui/widget/container/centercontainer",
     "ui/widget/confirmbox", "ui/widget/infomessage", "ui/widget/inputdialog", "ui/widget/menu",
-    "ui/widget/multiinputdialog", "ui/widget/textviewer" }) do
+    "ui/widget/multiinputdialog", "ui/widget/textviewer", "ui/widget/buttontable",
+    "ui/widget/titlebar", "ui/widget/verticalgroup" }) do
     package.preload[module] = function() return widget end
+end
+package.preload["ui/widget/buttontable"] = function()
+    local buttons = widget:extend{}
+    function buttons:new(value)
+        value.height = 48
+        value.buttons_layout = value.buttons
+        return widget.new(self, value)
+    end
+    return buttons
 end
 package.preload.device = function()
     return { screen = { getWidth = function() return 600 end, getHeight = function() return 800 end,

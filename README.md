@@ -26,7 +26,9 @@ target runtimes. See [testing and device limits](tests/README.md).
 - Alternatively, use **Tools → Character Tracker → Add character**, **Add location**
   or **Add faction** to enter a name and optional note. The default type is
   `character`; the other two commands explicitly choose another type.
-- **Object list** opens the sorted object list. Tap an object for its sheet.
+- **Object list** opens three text tabs: **Characters**, **Locations** and
+  **Factions**, with Characters selected each time the list opens. Each tab keeps
+  the usual sorting; empty tabs remain accessible. Tap an object for its sheet.
   Names and aliases use KOReader's Unicode-aware lowercase comparison. Different
   types can share a name; ambiguous same-type matches are not silently merged.
 
