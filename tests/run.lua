@@ -1,4 +1,4 @@
--- Run from the repository root: lua5.1 tests/run.lua [model|storage|series|actions]
+-- Run from the repository root: lua5.1 tests/run.lua [model|storage|series|actions|ui]
 package.path = "./tests/?.lua;./charactertracker.koplugin/?.lua;" .. package.path
 local support = require("support")
 local suites = { "model", "storage", "series", "actions", "ui" }

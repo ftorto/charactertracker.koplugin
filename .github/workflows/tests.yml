@@ -1,0 +1,45 @@
+name: Lua regression tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: lua5.1
+            runtime: lua5.1
+          - package: luajit
+            runtime: luajit
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Install native test runtime
+        env:
+          LUA_PACKAGE: ${{ matrix.package }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y "$LUA_PACKAGE"
+      - name: Run real-code regression suite and module load checks
+        env:
+          LUA: ${{ matrix.runtime }}
+        run: |
+          mkdir -p /tmp/opencode
+          "$LUA" -v
+          "$LUA" tests/run.lua
+          "$LUA" tests/check_modules.lua charactertracker.koplugin/*.lua
+          git diff --check

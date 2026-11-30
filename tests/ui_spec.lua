@@ -118,6 +118,37 @@ test("UI ambiguous highlights and typed additions select candidates without dupl
     t:addCharacter("Shared"); eq(#t.characters, 3); eq(#menu().item_table, 2)
 end)
 
+test("UI highlight immediately creates a default character without storing an anchor", function()
+    local t = tracker({})
+    local selection = { text = "  Éowyn  ", pos0 = "start", pos1 = "end", page = 42 }
+    t:onAssignHighlightToCharacter(selection)
+    eq(#t.characters, 1)
+    local object = t.characters[1]
+    eq(object.name, "Éowyn"); eq(object.entity_type, "character")
+    eq(#object.notes, 0); eq(#object.relationships, 0)
+    eq(object.pos0, nil); eq(object.pos1, nil); eq(object.page, nil)
+    eq(object.highlight, nil); eq(object.anchor, nil)
+    assert(last().title:find("Éowyn", 1, true)); assert(last().text)
+    eq(selection.text, "  Éowyn  ")
+    object.aliases = { "White Lady" }; t:invalidateIndexes()
+    t:onAssignHighlightToCharacter({ text = "White Lady" })
+    eq(#t.characters, 1); assert(last().title:find("Éowyn", 1, true))
+end)
+
+test("UI relationship rows open actions before explicitly opening the resolved target", function()
+    local a, b = entity("a", "A"), entity("b", "B", "location")
+    a.relationships = { { target_id = "b", type = "located" } }
+    local t = tracker({ a, b })
+    for _, object in ipairs({ a, b }) do
+        t:showRelationshipManager(object)
+        menu().item_table[1].callback()
+        local actions = last()
+        eq(actions.title, "A → B (Located)")
+        button(actions, "Open 'B'")()
+        assert(last().title:find("B", 1, true)); assert(last().text)
+    end
+end)
+
 test("UI stale legacy editors cannot mutate detached or removed objects", function()
     for _, edit in ipairs({
         { "showAddNoteDialog", "note", "Save" }, { "showAddAliasDialog", "alias", "Add" },
