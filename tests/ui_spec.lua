@@ -350,11 +350,14 @@ for _, scenario in ipairs({ "collision", "same name different ID", "unlink" }) d
         t:showCharacterList(); local list = menu()
         local notes, aliases, relations = t:showNotesManager(a), t:showAliasManager(a), t:showRelationshipManager(a)
         local picker = t:showMergePicker(a)
+        local add_link = t:showAddRelationshipPicker(a)
+        local choices = t:showObjectCandidates({ a, other })
         local sheet = t:showCharacterDetail(a); local nature = button(sheet, "Nature")
         if scenario == "unlink" then t:unlinkFromSeries(); assert(last().ok_callback())
         else assert(t:linkToSeries("Target")) end
         eq(sheet.closed, true); eq(notes.menu.closed, true); eq(aliases.menu.closed, true)
         eq(relations.menu.closed, true); eq(picker.menu.closed, true)
+        eq(add_link.menu.closed, true); eq(choices.menu.closed, true)
         nature()
         for _, object in ipairs(t.characters) do eq(object.entity_type, "character") end
         eq(list.closed, nil); eq(#list.item_table, #t.characters)
@@ -363,6 +366,33 @@ for _, scenario in ipairs({ "collision", "same name different ID", "unlink" }) d
             assert(t:getCharacterByName("Alice").id ~= "ct-1")
         elseif scenario == "same name different ID" then eq(t:getCharacterByName("Alice").id, "new")
         else eq(t:getCharacterByName("Alice"), nil); eq(t:currentObject("ct-1").name, "Bob") end
+    end)
+end
+
+test("UI book reload closes old object views even when IDs collide", function()
+    local a = entity("a", "Alice"); local t = tracker({ a })
+    t.storage.read = function() return { entity("a", "Bob") }, { source = "primary" } end
+    local notes = t:showNotesManager(a)
+    local sheet = t:showCharacterDetail(a); local nature = button(sheet, "Nature")
+    assert(t:loadData()); eq(sheet.closed, true); eq(notes.menu.closed, true)
+    nature(); eq(t:currentObject("a").name, "Bob")
+    eq(t:currentObject("a").entity_type, "character")
+end)
+
+for _, action in ipairs({ "rename", "edit alias", "delete alias", "add alias" }) do
+    test("UI identity preflight pins originally unique edges on " .. action, function()
+        local a, c = entity("a", "Shared"), entity("c", "C")
+        if action:find("alias") then a.name = "A"; a.aliases = { "Shared" } end
+        c.relationships = { { target = "Shared", type = "known", custom = "keep" } }
+        local t = tracker({ a, c }); local edge = c.relationships[1]
+        eq(t:resolveRelationshipTarget(edge), a)
+        if action == "rename" then input(t, "showRenameDialog", a, "Renamed", "Rename")()
+        elseif action == "edit alias" then input(t, "showEditAliasDialog", a, "New", "Save", 1)()
+        elseif action == "delete alias" then t:confirmDeleteAlias(a, 1); last().ok_callback()
+        else input(t, "showAddAliasDialog", a, "New", "Add")() end
+        t:ensureIndexes(); eq(t:resolveRelationshipTarget(edge), a)
+        eq(edge.target_id, "a"); eq(edge.target, nil); eq(edge.custom, "keep")
+        eq(t:getIncomingRelationships(a)[1].source_id, "c")
     end)
 end
 

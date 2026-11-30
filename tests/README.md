@@ -26,7 +26,7 @@ luajit tests/check_modules.lua charactertracker.koplugin/*.lua
 git diff --check
 ```
 
-Expected at this revision: **129 passed, 0 failed** per full suite, and **4 modules
+Expected at this revision: **145 passed, 0 failed** per full suite, and **4 modules
 compiled and loaded** per module check. A failed test or module load exits nonzero.
 The module checker compiles and executes all supplied files with KOReader stubs;
 the shell glob includes every current plugin Lua module, including `_meta.lua`.
@@ -60,12 +60,12 @@ for engine in ("lua51", "luajit21"):
     print("ENGINE", engine, flush=True)
     runtime = importlib.import_module("lupa." + engine).LuaRuntime()
     runtime.globals().arg = runtime.table_from([])
-    runtime.execute('dofile("tests/run.lua")')
+    runtime.execute('dofile("tests/run.lua"); io.stdout:flush()')
     # Fresh VM: module checking must not rely on suite-created global state.
     runtime = importlib.import_module("lupa." + engine).LuaRuntime()
     paths = sorted(str(path) for path in Path("charactertracker.koplugin").rglob("*.lua"))
     runtime.globals().arg = runtime.table_from(paths)
-    runtime.execute('dofile("tests/check_modules.lua")')
+    runtime.execute('dofile("tests/check_modules.lua"); io.stdout:flush()')
 PY
 git diff --check
 ```
@@ -121,6 +121,27 @@ against corrected behavior, not tests expecting the original bugs.
 | Redirect incoming/outgoing ID and legacy links; no silent graph loss | `actions_spec.lua`: cyclic/legacy/typed links, created vs pre-existing self-links, original-snapshot identity and ambiguous rejection; `series_spec.lua`: ID remap, orphan reservation and capture prevention. |
 | Dirty errors, no only-copy deletion, legacy arrays/IDs still readable | Storage/series fault tests, real backup repair, protected callback tests, model normalization/ID migration and `all object actions propagate save errors retain dirty edits and suppress success callbacks`. |
 | Native Lua/API compatibility, no device overclaim | Dual-runtime runner and all-module load checks; native upstream widget API sources are recorded in the Task 5 report. Actual device/UI behavior remains unchecked below. |
+
+## Final-review identity regressions
+
+- **I1, normalization boundary:** `storage_spec.lua` tests `storage load migration
+  save never captures an orphan ID for a legacy object` and `storage load migration
+  save never chooses the first duplicate ID owner` use actual isolated JSON files,
+  `Storage.read`, `loadData`/migration and save/reload. Both duplicate input orders
+  must leave the old target ID unresolved with legacy text/metadata intact.
+- **I2, identity edits:** `ui_spec.lua` parameterizes `UI identity preflight prevents
+  unresolved capture on ...` across rename, object deletion, alias add/edit/delete,
+  and `UI identity preflight pins originally unique edges on ...` across name/alias
+  edits. Assertions check actual resolution and incoming edges, not just counts.
+  `storage_spec.lua` adds `identity mutation refusal and unique edge pinning survive
+  checked storage round trips`, including atomic rejection and no later rebinding.
+- **I3, dataset-local view IDs:** `UI dataset transition closes all object views
+  for ...` covers colliding IDs, same-name/different-ID merging and unlink. It
+  checks sheets, all three managers, merge/link/object-choice pickers, refreshed
+  general lists and stale Nature callbacks. Book reload has its own collision test.
+  Existing same-graph import/fusion tests retain live stable-ID refresh coverage.
+- **M1, optional bridge logs:** the documented bridge explicitly flushes Lua stdout
+  after each suite/module run, before Python announces the next engine.
 
 ## Physical-device checklist
 

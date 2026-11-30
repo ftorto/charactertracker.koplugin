@@ -110,10 +110,21 @@ pending saves. Filesystem failures are reported, not announced as success.
   never guessed from a newly entered name. Lossy old filenames cannot reveal
   their original punctuation reliably.
 - Files remain plain, unversioned **JSON arrays**. Legacy fields are validated
-  and normalized, missing/duplicate IDs repaired without stealing valid IDs, and
-  uniquely resolved old name-based links migrated to IDs. Ambiguous/dangling links
-  are retained, not guessed away. Invalid entries block loading rather than being
-  silently discarded.
+  and normalized. IDs generated during normalization never reuse existing object
+  or relationship-target IDs. All owners of a duplicated ID receive new IDs:
+  links to the old duplicated ID remain unresolved, retaining their legacy
+  text/metadata rather than choosing
+  an arbitrary owner. Uniquely resolved old name-based links migrate to IDs;
+  ambiguous/dangling links are retained. Invalid entries block loading rather than
+  being silently discarded.
+- Rename, alias edits/deletion, object deletion and Nature pin originally unique
+  legacy links before changing name/type lookup. If the operation would change
+  the candidates of an unresolved link, it is visibly refused without deleting
+  that link or partially changing the graph. Resolve such links explicitly first.
+- IDs belong to one book/series dataset. Switching datasets (including unlink or
+  book reload) closes object sheets and their managers/pickers instead of attaching
+  them to another object with a coincidentally identical ID. General lists refresh.
+  Same-dataset import/fusion still refreshes surviving objects through stable IDs.
 
 Saves return success/error, check JSON encoding, directory creation, file writes,
 close, verification and rename. A same-directory temporary file is renamed into

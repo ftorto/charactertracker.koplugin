@@ -19,12 +19,17 @@ Automated evidence and the audit coverage map are in [tests/README.md](tests/REA
   handles backups and invalidates queued saves; switching is labeled accurately.
 - [x] Typed Unicode-aware lookup, ambiguity handling, stable unique IDs and
   preservation of unresolved legacy edges; validated legacy collection/rating data.
+  Normalization reserves orphan target IDs and reidentifies every duplicate owner
+  without choosing one. Identity edits pin unique edges or visibly refuse changes
+  to unresolved candidate sets, including rename/aliases/deletion.
 - [x] Explicit same-type fusion retains survivor ID/name/type, absorbed names as
   aliases, distinct notes, highest rating and conflicting metadata in notes;
   series import also retains existing-object relationships and remaps source IDs.
 - [x] One-tap Nature cycle and cross-type Invert retaining the exact label;
   reverse-edge deduplication and dirty-state/error propagation.
-- [x] Open views refresh, sort before display and reacquire current objects by ID.
+- [x] Open views refresh, sort before display and reacquire current objects by ID
+  within the same dataset. Book/series transitions close object sheets, managers
+  and object-bound pickers before a foreign dataset can reuse their local IDs.
   Stale callbacks cannot mutate removed/replaced objects or shifted rows.
   Native close-event cleanup unregisters refresh listeners.
 - [x] Highlight creates a default character immediately, opens a unique known

@@ -676,6 +676,8 @@ end
 
 function CharacterTracker:loadData()
     self:cancelScheduledSave()
+    -- IDs are local to a dataset, not a global identity across books/series.
+    self._graph_generation = (self._graph_generation or 0) + 1
     self._dirty = false
     self._load_error = nil
     self._new_database = false
@@ -847,14 +849,10 @@ function CharacterTracker:mergeObjects(survivor, absorbed, on_done)
     return true
 end
 
-function CharacterTracker:cycleEntityType(object, on_done)
-    if not self:canMutate() then return nil, self._load_error end
-    local object_index = self:getCharacterIndex(object)
-    if not object_index then return nil, "Cannot change a stale object" end
-    local next_type = { character = "location", location = "faction", faction = "character" }
-    local new_type = next_type[getEntityType(object)] or "location"
-    local proposed = Model.copy(self.characters)
-    proposed[object_index].entity_type = new_type
+-- Validate the whole proposed name/type candidate set before touching any edge.
+-- Unique legacy targets are pinned to their ORIGINAL ID; unresolved targets must
+-- retain exactly their original candidates, never capture or rebind implicitly.
+function CharacterTracker:preflightIdentityChange(proposed)
     local resolved = {}
     -- Preserve original graph identities before changing the typed-name lookup.
     -- Preflight the entire graph first: an unsafe unresolved/ambiguous edge must
@@ -870,11 +868,11 @@ function CharacterTracker:cycleEntityType(object, on_done)
                     local original_ids = {}
                     for _, candidate in ipairs(before) do original_ids[candidate.id] = true end
                     if #before ~= #after then
-                        return nil, "Type change would alter unresolved relationship: " .. edge.target
+                        return nil, "Change would alter unresolved relationship: " .. edge.target
                     end
                     for _, candidate in ipairs(after) do
                         if not original_ids[candidate.id] then
-                            return nil, "Type change would alter ambiguous relationship: " .. edge.target
+                            return nil, "Change would alter ambiguous relationship: " .. edge.target
                         end
                     end
                 end
@@ -884,6 +882,31 @@ function CharacterTracker:cycleEntityType(object, on_done)
     for _, entry in ipairs(resolved) do
         entry.edge.target_id, entry.edge.target = entry.id, nil
     end
+    return true
+end
+
+-- UI identity edits share the same atomic preflight as Nature. Rejection is
+-- visible and leaves both user fields and earlier unique edges untouched.
+function CharacterTracker:prepareIdentityChange(object, change)
+    local index = self:getCharacterIndex(object)
+    if not index then return end
+    local proposed = Model.copy(self.characters)
+    change(proposed[index], proposed, index)
+    local ok, err = self:preflightIdentityChange(proposed)
+    if not ok then UIManager:show(InfoMessage:new{ text = tostring(err) }) end
+    return ok, err
+end
+
+function CharacterTracker:cycleEntityType(object, on_done)
+    if not self:canMutate() then return nil, self._load_error end
+    local object_index = self:getCharacterIndex(object)
+    if not object_index then return nil, "Cannot change a stale object" end
+    local next_type = { character = "location", location = "faction", faction = "character" }
+    local new_type = next_type[getEntityType(object)] or "location"
+    local proposed = Model.copy(self.characters)
+    proposed[object_index].entity_type = new_type
+    local ok, preflight_err = self:preflightIdentityChange(proposed)
+    if not ok then return nil, preflight_err end
     object.entity_type = new_type
     self.character_list_cache = nil
     self:markDirty("all")
@@ -1068,7 +1091,7 @@ function CharacterTracker:showNotesManager(character, on_close)
     handle = self:showMenu(function()
         local current = self:currentObject(object_id)
         return T(_("Notes - %1"), current and current.name or "")
-    end, buildItems, on_close)
+    end, buildItems, on_close, true)
     return handle
 end
 
@@ -1258,7 +1281,7 @@ function CharacterTracker:showAliasManager(character, on_close)
     handle = self:showMenu(function()
         local current = self:currentObject(object_id)
         return T(_("Aliases - %1"), current and current.name or "")
-    end, buildItems, on_close)
+    end, buildItems, on_close, true)
     return handle
 end
 
@@ -1367,6 +1390,9 @@ function CharacterTracker:showAddAliasDialog(character, on_done)
                             end
                         end
 
+                        if not self:prepareIdentityChange(character, function(candidate)
+                            candidate.aliases[#candidate.aliases + 1] = alias
+                        end) then return end
                         character.aliases = character.aliases or {}
                         character.aliases[#character.aliases + 1] = alias
                         self:markDirty("names")
@@ -1437,6 +1463,9 @@ function CharacterTracker:showEditAliasDialog(character, alias_index, on_done)
                             end
                         end
 
+                        if not self:prepareIdentityChange(character, function(candidate)
+                            candidate.aliases[alias_index] = alias
+                        end) then return end
                         character.aliases[alias_index] = alias
                         self:markDirty("names")
                         UIManager:show(InfoMessage:new{
@@ -1463,6 +1492,9 @@ function CharacterTracker:confirmDeleteAlias(character, alias_index, on_done)
         ok_text = _("Delete"),
         ok_callback = function()
             if not self:canEditObject(character) or not selected() then return end
+            if not self:prepareIdentityChange(character, function(candidate)
+                table.remove(candidate.aliases, alias_index)
+            end) then return end
             table.remove(character.aliases, alias_index)
             self:markDirty("names")
             UIManager:show(InfoMessage:new{
@@ -1534,7 +1566,7 @@ function CharacterTracker:showRelationshipManager(character, on_close)
     handle = self:showMenu(function()
         local current = self:currentObject(object_id)
         return T(_("Relationships - %1"), current and current.name or "")
-    end, buildItems, on_close)
+    end, buildItems, on_close, true)
     return handle
 end
 
@@ -1637,7 +1669,7 @@ function CharacterTracker:showAddRelationshipPicker(character, on_done)
             }
         end
         return items
-    end)
+    end, nil, true)
     return handle
 end
 
@@ -1852,6 +1884,9 @@ function CharacterTracker:deleteCharacter(character)
             if not self:canMutate() then return end
             local idx = self:getCharacterIndex(character)
             if idx then
+                if not self:prepareIdentityChange(character, function(_, proposed, index)
+                    table.remove(proposed, index)
+                end) then return end
                 -- Also clean up relationships pointing to this character
                 self:ensureIndexes()
                 for _i, char in ipairs(self.characters) do
@@ -1924,7 +1959,9 @@ function CharacterTracker:showRenameDialog(character, on_done)
 
                         local old_name = character.name
 
-                        -- Relationships reference ids, so no scan is needed here.
+                        if not self:prepareIdentityChange(character, function(candidate)
+                            candidate.name = new_name
+                        end) then return end
                         character.name = new_name
                         normalized_name_cache[character] = nil
                         self.characters_sorted = false
@@ -2094,6 +2131,7 @@ end
 function CharacterTracker:showCharacterDetail(character)
     if not self:getCharacterIndex(character) then return end
     local object_id = character.id
+    local graph_generation = self._graph_generation
     local viewer
     local refresh
     local closed = false
@@ -2206,6 +2244,7 @@ function CharacterTracker:showCharacterDetail(character)
 
     refresh = function()
         if closed then return end
+        if graph_generation ~= self._graph_generation then UIManager:close(viewer); return end
         character = self:currentObject(object_id)
         if not character then UIManager:close(viewer); return end
         viewer.title = getEntityIcon(character) .. " " .. character.name
@@ -2264,7 +2303,7 @@ function CharacterTracker:showMergePicker(object, on_done)
             end
         end
         return items
-    end)
+    end, nil, true)
     return handle
 end
 
@@ -2292,7 +2331,7 @@ function CharacterTracker:showObjectCandidates(candidates)
             end
         end
         return items
-    end)
+    end, nil, true)
     return handle
 end
 
@@ -2304,10 +2343,13 @@ end
 --- grow with the number of characters, notes, aliases or series: a
 --- ButtonDialog would instantiate one widget per row up front.
 --- Returns a handle with refresh() and close().
-function CharacterTracker:showMenu(title, build_items, on_close)
+-- Object-bound menus may reacquire stable IDs after a same-graph import/fusion,
+-- but must close BEFORE rebuilding against a different dataset's local IDs.
+function CharacterTracker:showMenu(title, build_items, on_close, object_bound)
     local menu_container
     local menu
     local closed = false
+    local graph_generation = self._graph_generation
     local function getTitle() return type(title) == "function" and title() or title end
 
     local function close()
@@ -2335,6 +2377,7 @@ function CharacterTracker:showMenu(title, build_items, on_close)
     menu.show_parent = menu_container
     local refresh = function()
         if closed then return end
+        if object_bound and graph_generation ~= self._graph_generation then close(); return end
         local items = build_items()
         if not closed then menu:switchItemTable(getTitle(), items, 1) end
     end
@@ -2627,6 +2670,7 @@ end
 
 local function commitSeriesTransition(self, name, path, objects, candidates)
     self:cancelScheduledSave()
+    self._graph_generation = (self._graph_generation or 0) + 1
     self:setSeriesName(name, name and path or nil)
     self.data_file, self.characters = path, objects
     self._data_candidates = candidates

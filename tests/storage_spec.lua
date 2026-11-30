@@ -115,6 +115,42 @@ test("storage load migration save never chooses the first duplicate ID owner", f
     end
 end)
 
+test("identity mutation refusal and unique edge pinning survive checked storage round trips", function()
+    for _, action in ipairs({ "rename", "delete", "edit alias", "delete alias", "add alias" }) do
+        local path = temp()
+        local a, b, c, d = entity("a", "Shared"), entity("b", "Shared", "location"),
+            entity("c", "C"), entity("d", "Unique")
+        if action:find("alias") then a.name = "A"; a.aliases = { "Shared" } end
+        if action == "add alias" then b.name = "B"; a.aliases = {} end
+        c.relationships = { { target = "Shared", type = "unresolved", custom = 7 },
+            { target = "Unique", type = "unique" } }
+        local t = s.fresh({ a, b, c, d })
+        t.storage = storage{ json = codec(), fs = { makePath = function() return true end } }
+        t.getDataFilePath = function() return path end
+        local function submit(method, value, index)
+            t[method](t, a, index)
+            local dialog = s.shown[#s.shown]; dialog.input = value
+            dialog.buttons[1][2].callback()
+        end
+        if action == "rename" then submit("showRenameDialog", "Renamed")
+        elseif action == "delete" then t:deleteCharacter(a); s.shown[#s.shown].ok_callback()
+        elseif action == "edit alias" then submit("showEditAliasDialog", "New", 1)
+        elseif action == "delete alias" then t:confirmDeleteAlias(a, 1); s.shown[#s.shown].ok_callback()
+        else submit("showAddAliasDialog", "Shared") end
+        t:ensureIndexes(); eq(t:resolveRelationshipTarget(c.relationships[1]), nil, action)
+        eq(t._dirty, false); eq(c.relationships[2].target_id, nil, "rejected action must be atomic")
+        t:showRenameDialog(d); local dialog = s.shown[#s.shown]
+        dialog.input = "Renamed unique"; dialog.buttons[1][2].callback()
+        eq(c.relationships[2].target_id, "d")
+        assert(t:saveData(true)); assert(t:loadData())
+        local edges = t:currentObject("c").relationships
+        eq(#edges, 2); eq(t:resolveRelationshipTarget(edges[1]), nil)
+        eq(edges[1].target, "Shared"); eq(edges[1].custom, 7)
+        eq(t:resolveRelationshipTarget(edges[2]), t:currentObject("d"))
+        eq(t:getIncomingRelationships(t:currentObject("b"))[1], nil)
+    end
+end)
+
 test("storage round trips actual JSON files and keeps the previous validated snapshot", function()
     local path = temp()
     local store = storage{ json = codec(), fs = { makePath = function() return true end } }
