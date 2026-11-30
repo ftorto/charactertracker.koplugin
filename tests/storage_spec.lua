@@ -75,6 +75,46 @@ local function fake(seed, fault, json)
     return storage{ json = json or codec(), fs = fs }, files, opens, removed
 end
 
+test("storage load migration save never captures an orphan ID for a legacy object", function()
+    local path = temp()
+    local a = entity("a", "Source")
+    a.relationships = { { target_id = "ct-1", target = "Absent", type = "knows", custom = "keep" } }
+    put(path, codec().encode({ a, { name = "Unrelated" } }))
+    local store = storage{ json = codec(), fs = { makePath = function() return true end } }
+    local read = assert(store.read(path))
+    assert(read[2].id ~= "ct-1", "normalization captured orphan ct-1")
+    local t = s.fresh(); t.storage = store
+    t.getDataFilePath = function() return path end
+    assert(t:loadData())
+    local edge = t:currentObject("a").relationships[1]
+    eq(t:resolveRelationshipTarget(edge), nil); eq(edge.target, "Absent")
+    assert(t:saveData(true)); assert(t:loadData())
+    edge = t:currentObject("a").relationships[1]
+    eq(t:resolveRelationshipTarget(edge), nil); eq(edge.target_id, "ct-1")
+    eq(edge.target, "Absent"); eq(edge.custom, "keep")
+end)
+
+test("storage load migration save never chooses the first duplicate ID owner", function()
+    for _, reverse in ipairs({ false, true }) do
+        local path = temp()
+        local a, b, c = entity("dup", "First"), entity("dup", "Second"), entity("c", "Source")
+        c.relationships = { { target_id = "dup", target = "First", type = "unknown", custom = 7 } }
+        put(path, codec().encode(reverse and { b, a, c } or { a, b, c }))
+        local store = storage{ json = codec(), fs = { makePath = function() return true end } }
+        local read = assert(store.read(path))
+        assert(read[1].id ~= "dup" and read[2].id ~= "dup", "arbitrary duplicate owner retained dup")
+        local t = s.fresh(); t.storage = store
+        t.getDataFilePath = function() return path end
+        assert(t:loadData()); eq(t:currentObject("dup"), nil)
+        local edge = t:currentObject("c").relationships[1]
+        eq(t:resolveRelationshipTarget(edge), nil); eq(edge.target, "First")
+        assert(t:saveData(true)); assert(t:loadData())
+        edge = t:currentObject("c").relationships[1]
+        eq(t:resolveRelationshipTarget(edge), nil); eq(edge.target_id, "dup")
+        eq(edge.target, "First"); eq(edge.custom, 7)
+    end
+end)
+
 test("storage round trips actual JSON files and keeps the previous validated snapshot", function()
     local path = temp()
     local store = storage{ json = codec(), fs = { makePath = function() return true end } }

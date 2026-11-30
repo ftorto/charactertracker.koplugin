@@ -68,7 +68,8 @@ test("IDs remain unique without stealing later valid IDs", function()
     local objects, changed = s.model().normalize({ entity("same", "A"), entity("same", "B"),
         entity("", "C"), entity("ct-1", "D") })
     assert(objects and changed)
-    eq(objects[1].id, "same")
+    assert(objects[1].id ~= "same" and objects[2].id ~= "same",
+        "no duplicate owner may inherit the ambiguous identity")
     eq(objects[4].id, "ct-1")
     local seen = {}
     for _, object in ipairs(objects) do

@@ -242,7 +242,7 @@ test("UI object managers follow current IDs after import and close when removed"
     eq(sheet.closed, true); eq(count(t), 0)
 end)
 
-test("UI graph-switch refreshes lists and sheets with current series objects", function()
+test("UI graph-switch refreshes lists but closes old object sheets", function()
     local a = entity("a", "A"); local t = tracker({ a })
     local settings = {}
     t.ui.doc_settings = { readSetting = function(_, k) return settings[k] end,
@@ -251,8 +251,9 @@ test("UI graph-switch refreshes lists and sheets with current series objects", f
     t:showCharacterList(); local list = menu()
     t:showCharacterDetail(a); local sheet = last()
     assert(t:linkToSeries("Saga")); eq(list.item_table[1].character, t:currentObject("a"))
-    button(sheet, "★ Rate")(); button(last(), "★★")()
-    eq(t:currentObject("a").rating, 2); eq(a.rating, 0)
+    eq(sheet.closed, true)
+    button(sheet, "Nature")()
+    eq(t:currentObject("a").entity_type, "character"); eq(a.rating, 0)
 end)
 
 test("UI removed edge callbacks cannot delete or invert its successor", function()
@@ -310,11 +311,59 @@ test("UI deletion preserves typed namesake and authoritative orphan relationship
     local a, b, c = entity("a", "Shared"), entity("b", "Shared", "location"), entity("c", "C")
     c.relationships = { { target = "Shared", target_type = "location", type = "visit" },
         { target_id = "orphan", target = "Shared", type = "lost" },
-        { target_id = "a", type = "remove" }, { target = "Shared", type = "ambiguous" } }
+        { target_id = "a", type = "remove" } }
     local t = tracker({ a, b, c }); t:deleteCharacter(a); last().ok_callback()
-    eq(#c.relationships, 3); eq(c.relationships[1].target_type, "location")
-    eq(c.relationships[2].target_id, "orphan"); eq(c.relationships[3].type, "ambiguous")
+    eq(#c.relationships, 2); eq(c.relationships[1].target_type, "location")
+    eq(c.relationships[2].target_id, "orphan"); eq(t:resolveRelationshipTarget(c.relationships[1]), b)
 end)
+
+for _, action in ipairs({ "rename", "delete", "edit alias", "delete alias", "add alias" }) do
+    test("UI identity preflight prevents unresolved capture on " .. action, function()
+        local a, b, c = entity("a", "Shared"), entity("b", "Shared", "location"), entity("c", "C")
+        if action:find("alias") then a.name = "A"; a.aliases = { "Shared" } end
+        if action == "add alias" then b.name = "B"; a.aliases = {} end
+        c.relationships = { { target = "Shared", type = "unknown", custom = 9 } }
+        local t = tracker({ a, b, c }); local edge = c.relationships[1]
+        eq(t:resolveRelationshipTarget(edge), nil)
+        if action == "rename" then input(t, "showRenameDialog", a, "Renamed", "Rename")()
+        elseif action == "delete" then t:deleteCharacter(a); last().ok_callback()
+        elseif action == "edit alias" then input(t, "showEditAliasDialog", a, "New", "Save", 1)()
+        elseif action == "delete alias" then t:confirmDeleteAlias(a, 1); last().ok_callback()
+        else input(t, "showAddAliasDialog", a, "Shared", "Add")() end
+        eq(t:resolveRelationshipTarget(edge), nil); eq(#c.relationships, 1)
+        eq(edge.target, "Shared"); eq(edge.custom, 9)
+        eq(t._dirty, false); assert(last().text and last().text ~= "")
+    end)
+end
+
+for _, scenario in ipairs({ "collision", "same name different ID", "unlink" }) do
+    test("UI dataset transition closes all object views for " .. scenario, function()
+        local a, other = entity("ct-1", "Alice"), entity("other", "Other")
+        local t = tracker({ a, other }); local settings = {}
+        t.ui.doc_settings = { readSetting = function(_, k) return settings[k] end,
+            saveSetting = function(_, k, v) settings[k] = v end }
+        t.getBookDataCandidates = function() return { "/virtual/book.json" } end
+        if scenario == "unlink" then t:setSeriesName("Saga") end
+        local target = scenario == "same name different ID" and entity("new", "Alice") or entity("ct-1", "Bob")
+        t.storage.read = function() return { target }, { source = "primary" } end
+        t:showCharacterList(); local list = menu()
+        local notes, aliases, relations = t:showNotesManager(a), t:showAliasManager(a), t:showRelationshipManager(a)
+        local picker = t:showMergePicker(a)
+        local sheet = t:showCharacterDetail(a); local nature = button(sheet, "Nature")
+        if scenario == "unlink" then t:unlinkFromSeries(); assert(last().ok_callback())
+        else assert(t:linkToSeries("Target")) end
+        eq(sheet.closed, true); eq(notes.menu.closed, true); eq(aliases.menu.closed, true)
+        eq(relations.menu.closed, true); eq(picker.menu.closed, true)
+        nature()
+        for _, object in ipairs(t.characters) do eq(object.entity_type, "character") end
+        eq(list.closed, nil); eq(#list.item_table, #t.characters)
+        if scenario == "collision" then
+            eq(t:currentObject("ct-1").name, "Bob")
+            assert(t:getCharacterByName("Alice").id ~= "ct-1")
+        elseif scenario == "same name different ID" then eq(t:getCharacterByName("Alice").id, "new")
+        else eq(t:getCharacterByName("Alice"), nil); eq(t:currentObject("ct-1").name, "Bob") end
+    end)
+end
 
 test("UI merge picker title follows rename and closes when survivor disappears", function()
     local a, b = entity("a", "A"), entity("b", "B")
