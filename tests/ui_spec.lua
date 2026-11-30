@@ -33,6 +33,40 @@ local function count(t)
 end
 
 -- Missing registry notifications leave already-open real lists/sheets stale.
+test("UI object nature uses text in sheets lists relationships and pickers", function()
+    local a, b, c = entity("a", "Alice"), entity("b", "Castle", "location"),
+        entity("c", "Guild", "faction")
+    a.relationships = { { target_id = "b", type = "from_location" } }
+    c.relationships = { { target_id = "a", type = "knows" } }
+    local t = tracker({ a, b, c })
+    local labels = { a = "Character", b = "Location", c = "Faction" }
+    t:showCharacterList()
+    for _, row in ipairs(menu().item_table) do
+        eq(row.mandatory, labels[row.character.id]); eq(row.shortcut, nil)
+    end
+    for _, object in ipairs({ a, b, c }) do
+        t:showCharacterDetail(object)
+        eq(last().title, object.name .. " (" .. labels[object.id] .. ")")
+    end
+    local detail = t:buildCharacterDetailText(a)
+    assert(detail:find("[Location] Castle", 1, true))
+    assert(detail:find("[Faction] Guild", 1, true))
+    t:showRelationshipManager(a)
+    eq(menu().item_table[1].mandatory, "Location")
+    eq(menu().item_table[2].mandatory, "Faction")
+    eq(menu().item_table[1].shortcut, nil); eq(menu().item_table[2].shortcut, nil)
+    t:showAddRelationshipPicker(a)
+    for _, row in ipairs(menu().item_table) do
+        eq(row.mandatory, row.text == "Castle" and "Location" or "Faction")
+        eq(row.shortcut, nil)
+    end
+    t:showObjectCandidates({ a, b, c })
+    for _, row in ipairs(menu().item_table) do
+        assert(row.mandatory == "Character" or row.mandatory == "Location" or row.mandatory == "Faction")
+        eq(row.shortcut, nil)
+    end
+end)
+
 test("UI rating rename and deletion refresh every open list and sheet", function()
     local a, z = entity("a", "Alpha"), entity("z", "Zulu")
     local t = tracker({ z, a })
@@ -58,7 +92,10 @@ test("UI Nature cycles in one tap and refreshes despite failed save", function()
     for _, kind in ipairs({ "location", "faction", "character" }) do
         button(sheet, "Nature")()
         eq(a.entity_type, kind); eq(list.item_table[1].character.entity_type, kind)
-        assert(sheet.title:find(kind == "location" and "🏠" or kind == "faction" and "🛡" or "👤", 1, true))
+        local label = kind == "location" and "Location" or kind == "faction" and "Faction" or "Character"
+        eq(sheet.title, "Alpha (" .. label .. ")")
+        eq(list.item_table[1].mandatory, label)
+        eq(list.item_table[1].shortcut, nil)
     end
     eq(t._dirty, true)
 end)
@@ -114,7 +151,7 @@ test("UI ambiguous highlights and typed additions select candidates without dupl
     t:onAssignHighlightToCharacter({ text = "Shared" }); local choices = menu().item_table
     eq(#t.characters, 3); eq(#choices, 3)
     eq(choices[1].mandatory, "Character"); eq(choices[2].mandatory, "Location")
-    choices[2].callback(); assert(last().title:find("🏠", 1, true))
+    choices[2].callback(); assert(last().title:find("(Location)", 1, true))
     t:addCharacter("Shared"); eq(#t.characters, 3); eq(#menu().item_table, 2)
 end)
 

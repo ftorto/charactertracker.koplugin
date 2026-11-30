@@ -100,16 +100,14 @@ RELATIONSHIP_LABELS.inside_location = _("Inside location")
 RELATIONSHIP_LABELS.inside_faction = _("Inside faction")
 
 local ENTITY_TYPES = {
-    { key = "character", label = _("Character"), icon = "👤" },
-    { key = "location", label = _("Location"), icon = "🏠" },
-    { key = "faction", label = _("Faction"), icon = "🛡" },
+    { key = "character", label = _("Character") },
+    { key = "location", label = _("Location") },
+    { key = "faction", label = _("Faction") },
 }
 
 local ENTITY_LABELS = {}
-local ENTITY_ICONS = {}
 for _i, entity_type in ipairs(ENTITY_TYPES) do
     ENTITY_LABELS[entity_type.key] = entity_type.label
-    ENTITY_ICONS[entity_type.key] = entity_type.icon
 end
 
 local function getEntityType(entity)
@@ -118,10 +116,6 @@ end
 
 local function getEntityLabel(entity)
     return ENTITY_LABELS[getEntityType(entity)] or ENTITY_LABELS.character
-end
-
-local function getEntityIcon(entity)
-    return ENTITY_ICONS[getEntityType(entity)] or ENTITY_ICONS.character
 end
 
 local function getEntityLinkType(source, target)
@@ -1530,7 +1524,7 @@ function CharacterTracker:showRelationshipManager(character, on_close)
             local source, edge = character, rel
             items[#items + 1] = {
                 text = display,
-                shortcut = target and getEntityIcon(target),
+                mandatory = target and getEntityLabel(target),
                 callback = function()
                     local index = self:relationshipIndex(source, edge)
                     if index then self:showRelationshipActionsDialog(source, index, handle.refresh) end
@@ -1546,7 +1540,7 @@ function CharacterTracker:showRelationshipManager(character, on_close)
             local edge = source and source.relationships[rel.relationship_index]
             items[#items + 1] = {
                 text = display,
-                shortcut = source and getEntityIcon(source),
+                mandatory = source and getEntityLabel(source),
                 callback = function()
                     local index = source and self:relationshipIndex(source, edge)
                     if index then self:showRelationshipActionsDialog(source, index, handle.refresh) end
@@ -1655,7 +1649,6 @@ function CharacterTracker:showAddRelationshipPicker(character, on_done)
             items[#items + 1] = {
                 text = target.name,
                 mandatory = getEntityLabel(target),
-                shortcut = getEntityIcon(target),
                 callback = function()
                     if not self:canEditObject(source) or not self:getCharacterIndex(target) then return end
                     handle.close()
@@ -2100,14 +2093,14 @@ function CharacterTracker:buildCharacterDetailText(character)
             parts[#parts + 1] = "  " .. _("Relationships") .. "\n"
             for _i, rel in ipairs(outgoing) do
                 local target = self:resolveRelationshipTarget(rel)
-                local target_icon = target and (getEntityIcon(target) .. " ") or ""
-                parts[#parts + 1] = "  → " .. target_icon .. self:getRelationshipTargetName(rel)
+                local target_nature = target and ("[" .. getEntityLabel(target) .. "] ") or ""
+                parts[#parts + 1] = "  → " .. target_nature .. self:getRelationshipTargetName(rel)
                     .. " (" .. getRelationshipLabel(rel.type) .. ")\n"
             end
             for _i, rel in ipairs(incoming) do
                 local source = self.character_by_id[rel.source_id]
-                local source_icon = source and (getEntityIcon(source) .. " ") or ""
-                parts[#parts + 1] = "  ← " .. source_icon .. self:getRelationshipSourceName(rel)
+                local source_nature = source and ("[" .. getEntityLabel(source) .. "] ") or ""
+                parts[#parts + 1] = "  ← " .. source_nature .. self:getRelationshipSourceName(rel)
                     .. " (" .. getRelationshipLabel(rel.type) .. ")\n"
             end
         end
@@ -2247,14 +2240,14 @@ function CharacterTracker:showCharacterDetail(character)
         if graph_generation ~= self._graph_generation then UIManager:close(viewer); return end
         character = self:currentObject(object_id)
         if not character then UIManager:close(viewer); return end
-        viewer.title = getEntityIcon(character) .. " " .. character.name
+        viewer.title = character.name .. " (" .. getEntityLabel(character) .. ")"
         viewer.text = self:buildCharacterDetailText(character)
         viewer.buttons_table = buildButtons()
         viewer:reinit()
     end
 
     viewer = TextViewer:new{
-        title = getEntityIcon(character) .. " " .. character.name,
+        title = character.name .. " (" .. getEntityLabel(character) .. ")",
         text = self:buildCharacterDetailText(character),
         width = math.floor(Device.screen:getWidth() * 0.9),
         height = math.floor(Device.screen:getHeight() * 0.85),
@@ -2321,7 +2314,6 @@ function CharacterTracker:showObjectCandidates(candidates)
                 items[#items + 1] = {
                     text = candidate.name,
                     mandatory = getEntityLabel(candidate),
-                    shortcut = getEntityIcon(candidate),
                     callback = function()
                         if not self:getCharacterIndex(candidate) then return end
                         handle.close()
@@ -2458,7 +2450,6 @@ function CharacterTracker:buildCharacterListItems()
             item_table[#item_table + 1] = {
                 text = display_name .. info,
                 mandatory = getEntityLabel(entity),
-                shortcut = getEntityIcon(entity),
                 character = entity,
                 callback = function()
                     self:showCharacterDetail(entity)
