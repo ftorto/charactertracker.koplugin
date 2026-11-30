@@ -37,12 +37,15 @@ end
 --- Missing legacy collections default to arrays; malformed present ones fail.
 function model.normalize(objects)
     if not isArray(objects) then return nil, "Objects must be a dense array" end
-    local reserved = {}
+    local reserved, id_counts = {}, {}
     for index, object in ipairs(objects) do
         if type(object) ~= "table" or not nonemptyString(object.name) then
             return nil, "Invalid object at index " .. index
         end
-        if nonemptyString(object.id) then reserved[object.id] = true end
+        if nonemptyString(object.id) then
+            reserved[object.id] = true
+            id_counts[object.id] = (id_counts[object.id] or 0) + 1
+        end
         for _, field in ipairs({ "aliases", "notes", "relationships" }) do
             local collection = object[field]
             if collection ~= nil and not isArray(collection) then
@@ -62,17 +65,23 @@ function model.normalize(objects)
                 if not valid then
                     return nil, "Invalid " .. field .. " entry " .. entry_index .. " at object " .. index
                 end
+                if field == "relationships" and nonemptyString(entry.target_id) then
+                    -- A dangling target is an absent identity, never an available ID.
+                    reserved[entry.target_id] = true
+                end
             end
         end
     end
 
     local result, changed = model.copy(objects), false
-    local seen, sequence = {}, 0
+    local sequence = 0
     for _, object in ipairs(result) do
         local function set(field, value)
             if object[field] ~= value then object[field], changed = value, true end
         end
-        if not nonemptyString(object.id) or seen[object.id] then
+        -- Reassign ALL duplicate owners, leaving the old ID unresolved. Keeping
+        -- the first owner would guess the meaning of every reference to that ID.
+        if not nonemptyString(object.id) or id_counts[object.id] > 1 then
             local id
             repeat
                 sequence = sequence + 1
@@ -81,7 +90,6 @@ function model.normalize(objects)
             reserved[id] = true
             set("id", id)
         end
-        seen[object.id] = true
         if not entity_types[object.entity_type] then set("entity_type", "character") end
         for _, field in ipairs({ "aliases", "notes", "relationships" }) do
             if object[field] == nil then set(field, {}) end

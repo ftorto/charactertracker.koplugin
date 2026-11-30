@@ -330,6 +330,7 @@ for _, action in ipairs({ "rename", "delete", "edit alias", "delete alias", "add
         elseif action == "edit alias" then input(t, "showEditAliasDialog", a, "New", "Save", 1)()
         elseif action == "delete alias" then t:confirmDeleteAlias(a, 1); last().ok_callback()
         else input(t, "showAddAliasDialog", a, "Shared", "Add")() end
+        t:ensureIndexes()
         eq(t:resolveRelationshipTarget(edge), nil); eq(#c.relationships, 1)
         eq(edge.target, "Shared"); eq(edge.custom, 9)
         eq(t._dirty, false); assert(last().text and last().text ~= "")
