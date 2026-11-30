@@ -1,33 +1,63 @@
-# Memory & performance optimisation checklist
+# Reliability and performance verification checklist
 
-## Completed items (checked after last rebuild)
+This is a behavior checklist, not a memory benchmark or device certification.
+Automated evidence and the audit coverage map are in [tests/README.md](tests/README.md).
 
-- [x] **Debounced saves** + atomic write via `path..".tmp"` + `os.rename`. Falls back to direct io.open/write if rename fails on FAT. `_dirty` flag + `scheduleSave()` with 3s debounce.
-- [x] **Lazy indexes** via `markDirty()` / `invalidateIndexes()` / `ensureIndexes()`. Indexes only rebuilt when a relevant kind changed (`"names"`, `"rels"`, or `"all"`). No more `rebuildCaches()` on every `saveData()`.
-- [x] **`normalizeName` memoisation**: `cachedNameKey()` uses a weak-keyed table so the key is computed once per character and never written to JSON. Hoisted out of inner loops.
-- [x] **`sortCharacters()`**: sorts on cached keys via `cachedNameKey()` instead of calling `normalizeName()` in the comparator.
-- [x] **Stable `id` per character**: generated with `newId()`, migrated from old JSON on load via migration script. Relationships now store `target_id` instead of `target` string, eliminating O(n) scans for renames/deletes.
-- [x] **`showMenu` helper** replaces one-`ButtonDialog`-per-row patterns. Notes / aliases / relationships / series pickers now use a scrollable `Menu` instead of hundreds of buttons, dramatically reducing RAM churn.
-- [x] **Detail view refreshed in place**: `TextViewer` with `reinit()` instead of rebuilding from scratch each time. The viewer's text string is updated and `reinit()` redraws.
-- [x] **Dialog references cleared**: all `_alias_dialog`, `_rel_dialog`, `_rel_picker`, `_rel_type_picker`, `_rating_dialog`, `_role_dialog`, `_series_dialog` set to `nil` via `tap_close_callback`.
-- [x] **`unlinkFromSeries`** no longer wipes the per‑book `characters.json`. It flushes pending edits (`saveData(true)`), sets series name to `nil`, and `loadData()` to restore the original list.
-- [x] **`seriesFileName()`** is now idempotent (percent‑encodes everything except spaces → `_`), so two different series names never map to the same file. `seriesNameFromFile()` reverses it.
-- [x] **Dead code removed**: `getCurrentPage`, `getCurrentChapter` and their only caller `getTocTitleByPage` were deleted.
-- [x] **Duplicate validation block removed**: `showAddAliasDialog` had two identical `normalizeName(alias) == normalizeName(character.name)` checks; kept only one.
-- [x] **README updated**: removed the “underline names / findAllText” section (never implemented); added reference to the new id‑based model.
-- [x] **Version bump / audit complete**: all mutation functions now call `markDirty()` instead of `saveData()` where appropriate, and `ensureIndexes()` guards every index‑dependent lookup.
+## Covered by executable regressions
 
-## Trade‑offs / known remaining items
+- [x] Checked temporary-file writes, close/readback/rename checks and last-good
+  `.bak`; no direct truncation or deletion fallback. Failed saves retain dirty
+  state and report errors rather than successful persistence.
+- [x] Invalid/unreadable databases block mutations; validated backup recovery
+  warns and schedules repair without copying corrupt bytes over the good backup.
+- [x] Sidecar creation and new-database fallback through KOReader candidates;
+  existing bad files are not silently bypassed. Legacy adjacent files stay readable.
+- [x] Transactional series link/unlink/switch: validate/write destination before
+  switching active settings. Unlink restores the prior book list, not shared data.
+- [x] Reversible new series filenames distinguish spaces/underscores/punctuation;
+  legacy files are selected by discovered path, not guessed. Delete checks errors,
+  handles backups and invalidates queued saves; switching is labeled accurately.
+- [x] Typed Unicode-aware lookup, ambiguity handling, stable unique IDs and
+  preservation of unresolved legacy edges; validated legacy collection/rating data.
+- [x] Explicit same-type fusion retains survivor ID/name/type, absorbed names as
+  aliases, distinct notes, highest rating and conflicting metadata in notes;
+  series import also retains existing-object relationships and remaps source IDs.
+- [x] One-tap Nature cycle and cross-type Invert retaining the exact label;
+  reverse-edge deduplication and dirty-state/error propagation.
+- [x] Open views refresh, sort before display and reacquire current objects by ID.
+  Stale callbacks cannot mutate removed/replaced objects or shifted rows.
+  Native close-event cleanup unregisters refresh listeners.
+- [x] Highlight creates a default character immediately, opens a unique known
+  name/alias, or shows an ambiguity chooser. No persistent passage anchor is made.
+- [x] Lua runner exercises real model/storage/main code with isolated KOReader
+  dependencies, actual temporary files and injected I/O failures. CI defines
+  native Lua 5.1 and LuaJIT jobs, with immutable action references.
 
-- Relationships that were stored as `target` string have been migrated to `target_id`. Old JSON files without an `id` field get the migration on next `loadData()`.
-- If the device is killed mid‑write (before `os.rename`), the old `path` may contain a truncated JSON file. The fallback `pcall(json.decode)` at load time means the user sees “corrupted file” and loses that series' data — but the main book data is safe because the atomic write happens on the *new* path.
-- The `findAllText` feature was never implemented; the README now just says it's not available rather than promising it.
+## Implementation choices, not measured performance guarantees
 
-## File changes summary
+- Normal mutations invalidate lazy name/relationship/list indexes; cached name
+  keys are kept outside serialized object data. These are not zero-allocation or
+  constant-time guarantees for all graph operations.
+- Scheduled edits coalesce around a 3-second save delay; explicit object actions,
+  series transitions and lifecycle events can force a save. Dirty state means
+  “not yet persisted”, not durable storage or an automatic retry guarantee.
+- Scrollable native `Menu` widgets and `TextViewer:reinit()` are used. Refresh
+  lifecycle is tested with stubs and checked against upstream APIs, not profiled
+  for RAM/CPU or certified for every KOReader release.
+- Old name-based links are converted only when resolvable; IDs do not eliminate
+  every graph scan. No automatic book-text indexing/underlining exists.
 
-| File | Main changes |
-|------|-------------|
-| `main.lua` | `init()`, `markDirty()`, `scheduleSave()`, `loadData()`, `saveData()`, `rebuildNameIndex()`, `rebuildRelationshipIndex()`, `ensureIndexes()`, weak‑keyed caches, stable ids, new index invalidation, debounced atomic writes, `showMenu` helper usage, micro‑opt star strings, migration, new helpers `seriesFileName()` / `seriesNameFromFile()`, dead‑code removal |
-| `README.md` | Removed underline/findAllText section; added id‑based model reference; series‑file‑name encoding docs |
+## Still to verify on physical hardware
 
-All files pass Lua syntax check (`luaparser` AST parse succeeds).
+- [ ] Execute the [device checklist](tests/README.md#physical-device-checklist)
+  on the actual KOReader version/device, including small screens/localization,
+  back/close controls, scrolling, keyboard behavior and e-ink repainting.
+- [ ] Verify configured central sidecars on read-only book storage, actual
+  filesystem replacement/error behavior and visible recovery dialogs using only
+  disposable fixture books/data.
+- [ ] Measure large-list/graph latency and memory before claiming improvements.
+- [ ] Evaluate power-loss/removable-media durability separately. There is no
+  fsync, power-cut, FAT replacement or “data can never be lost” guarantee.
+
+No device/emulator execution or hosted CI run is implied by these checked items.
+No license change, publication or automatic commit is part of this delivery.

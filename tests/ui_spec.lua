@@ -1,0 +1,375 @@
+local s = require("support")
+local test, eq, entity = s.test, s.eq, s.entity
+local UIManager = require("ui/uimanager")
+
+local function tracker(objects, fail)
+    local t = s.fresh(objects)
+    t.data_file = "/virtual/ui.json"
+    t.storage = { write = function()
+        if fail then return nil, "injected UI write failure" end
+        return true
+    end }
+    return t
+end
+local function last() return s.shown[#s.shown] end
+local function menu() return last()[1] end
+local function button(w, text)
+    for _, row in ipairs(w.buttons_table or w.buttons or {}) do
+        for _, b in ipairs(row) do
+            if b.text == text or b.text:find(text, 1, true) == 1 then return b.callback end
+        end
+    end
+    error("missing button: " .. text)
+end
+local function input(t, method, object, value, action, index)
+    if index then t[method](t, object, index) else t[method](t, object) end
+    local d = last(); d.input = value
+    return button(d, action or "Save")
+end
+local function count(t)
+    local n = 0
+    for _ in pairs(t._view_refresh or {}) do n = n + 1 end
+    return n
+end
+
+-- Missing registry notifications leave already-open real lists/sheets stale.
+test("UI rating rename and deletion refresh every open list and sheet", function()
+    local a, z = entity("a", "Alpha"), entity("z", "Zulu")
+    local t = tracker({ z, a })
+    t:showCharacterList(); local list = menu()
+    eq(list.item_table[1].character.id, "a")
+    t:showCharacterDetail(a); local sheet = last()
+    button(sheet, "★ Rate")(); button(last(), "★★★")()
+    assert(list.item_table[1].text:find("★★★", 1, true))
+    assert(sheet.text:find("★★★", 1, true))
+    input(t, "showRenameDialog", a, "Zzz", "Rename")()
+    eq(list.item_table[2].character.id, "a"); assert(sheet.title:find("Zzz", 1, true))
+    local old_row = list.item_table[2]
+    t:deleteCharacter(a); last().ok_callback()
+    eq(#list.item_table, 1); eq(sheet.closed, true)
+    local shown = #s.shown; old_row.callback(); eq(#s.shown, shown)
+end)
+
+test("UI Nature cycles in one tap and refreshes despite failed save", function()
+    local a = entity("a", "Alpha")
+    local t = tracker({ a }, true)
+    t:showCharacterList(); local list = menu()
+    t:showCharacterDetail(a); local sheet = last()
+    for _, kind in ipairs({ "location", "faction", "character" }) do
+        button(sheet, "Nature")()
+        eq(a.entity_type, kind); eq(list.item_table[1].character.entity_type, kind)
+        assert(sheet.title:find(kind == "location" and "🏠" or kind == "faction" and "🛡" or "👤", 1, true))
+    end
+    eq(t._dirty, true)
+end)
+
+test("UI Merge picker filters sorts confirms and refreshes detached dirty graph", function()
+    local a, b, c, x = entity("a", "Keeper"), entity("b", "Zulu"),
+        entity("c", "Alpha"), entity("x", "Elsewhere", "location")
+    local t = tracker({ b, a, x, c }, true)
+    t:showCharacterList(); local list = menu()
+    t:showCharacterDetail(b); local absorbed_sheet = last()
+    t:showCharacterDetail(a); local sheet = last()
+    button(sheet, "Merge")(); local picker = menu()
+    eq(#picker.item_table, 2); eq(picker.item_table[1].text, "Alpha")
+    eq(picker.item_table[2].text, "Zulu"); picker.item_table[2].callback()
+    local confirm = last(); assert(confirm.text:find("Keeper", 1, true)); assert(confirm.text:find("Zulu", 1, true))
+    eq(#t.characters, 4); confirm.ok_callback()
+    eq(#t.characters, 3); eq(#list.item_table, 3); eq(absorbed_sheet.closed, true)
+    assert(sheet.text:find("Zulu", 1, true)); eq(t._dirty, true)
+    button(sheet, "★ Rate")(); button(last(), "★★★★★")()
+    eq(t:getCharacterByName("Keeper").rating, 5); eq(a.rating, 0)
+end)
+
+test("UI Invert from incoming or outgoing rows supports cross-type and failed saves", function()
+    for _, incoming in ipairs({ false, true }) do
+        local a, b = entity("a", "A"), entity("b", "B", "location")
+        a.relationships = { { target_id = "b", type = "exact custom label" } }
+        local t = tracker({ a, b }, true)
+        t:showCharacterDetail(a); local sheet = last()
+        t:showRelationshipManager(incoming and b or a); local list = menu()
+        list.item_table[1].callback(); button(last(), "Invert")()
+        eq(#a.relationships, 0); eq(b.relationships[1].target_id, "a")
+        eq(b.relationships[1].type, "exact custom label")
+        assert(sheet.text:find("←", 1, true)); eq(#list.item_table, 2)
+        assert(list.item_table[1].text:find(incoming and "→" or "←", 1, true))
+    end
+end)
+
+test("UI registry cleans on native menu sheet and external container closure", function()
+    local a = entity("a", "A"); local t = tracker({ a })
+    t:showCharacterList(); local container = last(); local list = menu()
+    t:showCharacterDetail(a); local sheet = last()
+    eq(count(t), 2); sheet:onClose(); eq(count(t), 1)
+    list:onClose(); eq(count(t), 0)
+    local closes = 0
+    local h = t:showMenu("Test", function() return {} end, function() closes = closes + 1 end)
+    UIManager:close(last()); eq(count(t), 0); h.close(); eq(closes, 1)
+    eq(container.closed, true)
+end)
+
+test("UI ambiguous highlights and typed additions select candidates without duplicates", function()
+    local a, b, c = entity("a", "Shared"), entity("b", "Shared", "location"), entity("c", "Shared")
+    local t = tracker({ a, b, c })
+    t:onAssignHighlightToCharacter({ text = "Shared" }); local choices = menu().item_table
+    eq(#t.characters, 3); eq(#choices, 3)
+    eq(choices[1].mandatory, "Character"); eq(choices[2].mandatory, "Location")
+    choices[2].callback(); assert(last().title:find("🏠", 1, true))
+    t:addCharacter("Shared"); eq(#t.characters, 3); eq(#menu().item_table, 2)
+end)
+
+test("UI highlight immediately creates a default character without storing an anchor", function()
+    local t = tracker({})
+    local selection = { text = "  Éowyn  ", pos0 = "start", pos1 = "end", page = 42 }
+    t:onAssignHighlightToCharacter(selection)
+    eq(#t.characters, 1)
+    local object = t.characters[1]
+    eq(object.name, "Éowyn"); eq(object.entity_type, "character")
+    eq(#object.notes, 0); eq(#object.relationships, 0)
+    eq(object.pos0, nil); eq(object.pos1, nil); eq(object.page, nil)
+    eq(object.highlight, nil); eq(object.anchor, nil)
+    assert(last().title:find("Éowyn", 1, true)); assert(last().text)
+    eq(selection.text, "  Éowyn  ")
+    object.aliases = { "White Lady" }; t:invalidateIndexes()
+    t:onAssignHighlightToCharacter({ text = "White Lady" })
+    eq(#t.characters, 1); assert(last().title:find("Éowyn", 1, true))
+end)
+
+test("UI relationship rows open actions before explicitly opening the resolved target", function()
+    local a, b = entity("a", "A"), entity("b", "B", "location")
+    a.relationships = { { target_id = "b", type = "located" } }
+    local t = tracker({ a, b })
+    for _, object in ipairs({ a, b }) do
+        t:showRelationshipManager(object)
+        menu().item_table[1].callback()
+        local actions = last()
+        eq(actions.title, "A → B (Located)")
+        button(actions, "Open 'B'")()
+        assert(last().title:find("B", 1, true)); assert(last().text)
+    end
+end)
+
+test("UI stale legacy editors cannot mutate detached or removed objects", function()
+    for _, edit in ipairs({
+        { "showAddNoteDialog", "note", "Save" }, { "showAddAliasDialog", "alias", "Add" },
+        { "showRenameDialog", "Changed", "Rename" }, { "showEditNoteDialog", "new", "Save", 1 },
+        { "showEditAliasDialog", "new", "Save", 1 },
+    }) do
+        local a, b = entity("a", "A"), entity("b", "B")
+        a.notes = { "original" }; a.aliases = { "Original" }
+        local t = tracker({ a, b })
+        local callback = input(t, edit[1], a, edit[2], edit[3], edit[4])
+        assert(t:mergeObjects(a, b)); callback()
+        eq(a.name, "A"); eq(a.notes[1], "original"); eq(#a.notes, 1); eq(a.aliases[1], "Original"); eq(#a.aliases, 1)
+        eq(t:getCharacterByName("A").name, "A")
+    end
+end)
+
+test("UI stale rating role relation and delete confirmations cannot affect replacements", function()
+    local a, b, c = entity("a", "A"), entity("b", "B"), entity("c", "C")
+    a.relationships = { { target_id = "c", type = "friend" } }
+    local t = tracker({ a, b, c })
+    t:showRatingDialog(a); local rate = button(last(), "★★★★★")
+    t:showRoleDialog(a); local role = button(last(), "Main")
+    t:showCustomRelationshipDialog(a, c); local d = last(); d.input = "new"; local add = button(d, "Add")
+    t:confirmDeleteRelationship(a, 1); local del_rel = last().ok_callback
+    t:deleteCharacter(a); local del = last().ok_callback
+    assert(t:mergeObjects(a, b)); rate(); role(); add(); del_rel(); del()
+    eq(a.rating, 0); eq(a.role, ""); eq(#a.relationships, 1)
+    eq(#t.characters, 2); eq(t:getCharacterByName("A").rating, 0)
+end)
+
+test("UI shifted relationship indices never invert or delete the wrong edge", function()
+    for _, action in ipairs({ "Invert", "Delete" }) do
+        local a, b, c = entity("a", "A"), entity("b", "B"), entity("c", "C")
+        a.relationships = { { target_id = "b", type = "first" }, { target_id = "c", type = "second" } }
+        local t = tracker({ a, b, c })
+        t:showRelationshipActionsDialog(a, 2); local callback = button(last(), action)
+        table.remove(a.relationships, 1); t:markDirty("rels"); callback()
+        if action == "Delete" then last().ok_callback() end
+        eq(#a.relationships, 0)
+        if action == "Invert" then eq(c.relationships[1].type, "second"); eq(#b.relationships, 0) end
+    end
+end)
+
+test("UI shifted note alias selections reject stale edits and confirmations", function()
+    for _, field in ipairs({ "notes", "aliases" }) do
+        for _, deleting in ipairs({ false, true }) do
+            local a = entity("a", "A"); a[field] = { "first", "second", "third" }
+            local t = tracker({ a }); local callback
+            if deleting then
+                t[field == "notes" and "confirmDeleteNote" or "confirmDeleteAlias"](t, a, 2)
+                callback = last().ok_callback
+            else
+                callback = input(t, field == "notes" and "showEditNoteDialog" or "showEditAliasDialog", a, "changed", "Save", 2)
+            end
+            table.remove(a[field], 1); callback()
+            eq(table.concat(a[field], ","), "second,third")
+        end
+    end
+end)
+
+test("UI Unicode labels retain complete text in native scrollable managers", function()
+    local a, b = entity("a", "A"), entity("b", ("Ж"):rep(35))
+    local text = ("É"):rep(40)
+    a.notes = { text }; a.aliases = { text }; a.relationships = { { target_id = "b", type = "friend" } }
+    local t = tracker({ a, b })
+    t:showNotesManager(a); eq(menu().item_table[1].text, text)
+    t:showAliasManager(a); eq(menu().item_table[1].text, text)
+    t:showRelationshipManager(a); assert(menu().item_table[1].text:find(b.name, 1, true))
+end)
+
+test("UI object managers follow current IDs after import and close when removed", function()
+    local a, b = entity("a", "A"), entity("b", "B")
+    a.notes = { "first" }; a.aliases = { "Alias" }
+    local t = tracker({ a, b })
+    local notes = t:showNotesManager(a)
+    local aliases = t:showAliasManager(a)
+    local relations = t:showRelationshipManager(a)
+    t:showCharacterDetail(a); local sheet = last()
+    local imported = entity("external", "A")
+    imported.notes = { "imported" }; imported.aliases = { "New alias" }
+    imported.rating = 4
+    imported.relationships = { { target_id = "other", type = "ally" } }
+    assert(t:mergeCharacters({ imported, entity("other", "Other") }))
+    eq(notes.menu.item_table[2].text, "imported"); eq(aliases.menu.item_table[2].text, "New alias")
+    eq(#relations.menu.item_table, 2); assert(sheet.text:find("★★★★", 1, true))
+    notes.menu.item_table[#notes.menu.item_table].callback()
+    local d = last(); d.input = "live"; button(d, "Save")()
+    eq(t:currentObject("a").notes[3], "live"); eq(#a.notes, 1)
+    local current = t:currentObject("a"); t:deleteCharacter(current); last().ok_callback()
+    eq(notes.menu.closed, true); eq(aliases.menu.closed, true); eq(relations.menu.closed, true)
+    eq(sheet.closed, true); eq(count(t), 0)
+end)
+
+test("UI graph-switch refreshes lists but closes old object sheets", function()
+    local a = entity("a", "A"); local t = tracker({ a })
+    local settings = {}
+    t.ui.doc_settings = { readSetting = function(_, k) return settings[k] end,
+        saveSetting = function(_, k, v) settings[k] = v end }
+    t.storage.read = function() return { entity("a", "A") }, { source = "primary" } end
+    t:showCharacterList(); local list = menu()
+    t:showCharacterDetail(a); local sheet = last()
+    assert(t:linkToSeries("Saga")); eq(list.item_table[1].character, t:currentObject("a"))
+    eq(sheet.closed, true)
+    button(sheet, "Nature")()
+    eq(t:currentObject("a").entity_type, "character"); eq(a.rating, 0)
+end)
+
+test("UI removed edge callbacks cannot delete or invert its successor", function()
+    for _, action in ipairs({ "Invert", "Delete" }) do
+        local a, b, c = entity("a", "A"), entity("b", "B"), entity("c", "C")
+        a.relationships = { { target_id = "b", type = "first" }, { target_id = "c", type = "second" } }
+        local t = tracker({ a, b, c })
+        t:showRelationshipActionsDialog(a, 1); local d = last(); local callback = button(d, action)
+        table.remove(a.relationships, 1); t:markDirty("rels"); callback()
+        eq(#a.relationships, 1); eq(a.relationships[1].type, "second"); eq(#c.relationships, 0)
+        eq(last(), d)
+    end
+end)
+
+test("UI pending relationship deletion locates edge after unrelated removal", function()
+    local a, b, c = entity("a", "A"), entity("b", "B"), entity("c", "C")
+    a.relationships = { { target_id = "b", type = "first" }, { target_id = "c", type = "second" } }
+    local t = tracker({ a, b, c })
+    t:confirmDeleteRelationship(a, 2); local callback = last().ok_callback
+    table.remove(a.relationships, 1); t:markDirty("rels"); callback()
+    eq(#a.relationships, 0)
+end)
+
+test("UI merge confirmation rechecks changed type and displays rejection even when dirty", function()
+    local a, b = entity("a", "A"), entity("b", "B")
+    local t = tracker({ a, b })
+    t:showMergePicker(a); menu().item_table[1].callback(); local confirm = last()
+    b.entity_type = "location"; t:markDirty("all")
+    confirm.ok_callback(); eq(#t.characters, 2)
+    assert(last() ~= confirm and last().text and last().text ~= "")
+end)
+
+test("UI Nature preflight errors remain visible when unrelated edits are dirty", function()
+    local a, b = entity("a", "A"), entity("b", "B")
+    b.relationships = { { target = "A", target_type = "location", type = "unresolved" } }
+    local t = tracker({ a, b }); t:showCharacterDetail(a); local sheet = last()
+    t:markDirty(); button(sheet, "Nature")()
+    eq(a.entity_type, "character"); assert(last() ~= sheet and last().text ~= "")
+end)
+
+test("UI display toggles update already open sheets and lists", function()
+    local a = entity("a", "A"); a.rating = 5
+    local t = tracker({ a })
+    t.ui.doc_settings = { saveSetting = function() end }
+    t:showCharacterList(); local list = menu()
+    t:showCharacterDetail(a); local sheet = last()
+    t:showDisplaySettings(); menu().item_table[1].callback()
+    assert(not sheet.text:find("Rating", 1, true)); assert(not list.item_table[1].text:find("★", 1, true))
+    for _, row in ipairs(sheet.buttons_table) do
+        for _, b in ipairs(row) do assert(b.text ~= "★ Rate") end
+    end
+end)
+
+test("UI deletion preserves typed namesake and authoritative orphan relationships", function()
+    local a, b, c = entity("a", "Shared"), entity("b", "Shared", "location"), entity("c", "C")
+    c.relationships = { { target = "Shared", target_type = "location", type = "visit" },
+        { target_id = "orphan", target = "Shared", type = "lost" },
+        { target_id = "a", type = "remove" } }
+    local t = tracker({ a, b, c }); t:deleteCharacter(a); last().ok_callback()
+    eq(#c.relationships, 2); eq(c.relationships[1].target_type, "location")
+    eq(c.relationships[2].target_id, "orphan"); eq(t:resolveRelationshipTarget(c.relationships[1]), b)
+end)
+
+for _, action in ipairs({ "rename", "delete", "edit alias", "delete alias", "add alias" }) do
+    test("UI identity preflight prevents unresolved capture on " .. action, function()
+        local a, b, c = entity("a", "Shared"), entity("b", "Shared", "location"), entity("c", "C")
+        if action:find("alias") then a.name = "A"; a.aliases = { "Shared" } end
+        if action == "add alias" then b.name = "B"; a.aliases = {} end
+        c.relationships = { { target = "Shared", type = "unknown", custom = 9 } }
+        local t = tracker({ a, b, c }); local edge = c.relationships[1]
+        eq(t:resolveRelationshipTarget(edge), nil)
+        if action == "rename" then input(t, "showRenameDialog", a, "Renamed", "Rename")()
+        elseif action == "delete" then t:deleteCharacter(a); last().ok_callback()
+        elseif action == "edit alias" then input(t, "showEditAliasDialog", a, "New", "Save", 1)()
+        elseif action == "delete alias" then t:confirmDeleteAlias(a, 1); last().ok_callback()
+        else input(t, "showAddAliasDialog", a, "Shared", "Add")() end
+        t:ensureIndexes()
+        eq(t:resolveRelationshipTarget(edge), nil); eq(#c.relationships, 1)
+        eq(edge.target, "Shared"); eq(edge.custom, 9)
+        eq(t._dirty, false); assert(last().text and last().text ~= "")
+    end)
+end
+
+for _, scenario in ipairs({ "collision", "same name different ID", "unlink" }) do
+    test("UI dataset transition closes all object views for " .. scenario, function()
+        local a, other = entity("ct-1", "Alice"), entity("other", "Other")
+        local t = tracker({ a, other }); local settings = {}
+        t.ui.doc_settings = { readSetting = function(_, k) return settings[k] end,
+            saveSetting = function(_, k, v) settings[k] = v end }
+        t.getBookDataCandidates = function() return { "/virtual/book.json" } end
+        if scenario == "unlink" then t:setSeriesName("Saga") end
+        local target = scenario == "same name different ID" and entity("new", "Alice") or entity("ct-1", "Bob")
+        t.storage.read = function() return { target }, { source = "primary" } end
+        t:showCharacterList(); local list = menu()
+        local notes, aliases, relations = t:showNotesManager(a), t:showAliasManager(a), t:showRelationshipManager(a)
+        local picker = t:showMergePicker(a)
+        local sheet = t:showCharacterDetail(a); local nature = button(sheet, "Nature")
+        if scenario == "unlink" then t:unlinkFromSeries(); assert(last().ok_callback())
+        else assert(t:linkToSeries("Target")) end
+        eq(sheet.closed, true); eq(notes.menu.closed, true); eq(aliases.menu.closed, true)
+        eq(relations.menu.closed, true); eq(picker.menu.closed, true)
+        nature()
+        for _, object in ipairs(t.characters) do eq(object.entity_type, "character") end
+        eq(list.closed, nil); eq(#list.item_table, #t.characters)
+        if scenario == "collision" then
+            eq(t:currentObject("ct-1").name, "Bob")
+            assert(t:getCharacterByName("Alice").id ~= "ct-1")
+        elseif scenario == "same name different ID" then eq(t:getCharacterByName("Alice").id, "new")
+        else eq(t:getCharacterByName("Alice"), nil); eq(t:currentObject("ct-1").name, "Bob") end
+    end)
+end
+
+test("UI merge picker title follows rename and closes when survivor disappears", function()
+    local a, b = entity("a", "A"), entity("b", "B")
+    local t = tracker({ a, b }); local h = t:showMergePicker(a)
+    input(t, "showRenameDialog", a, "Renamed", "Rename")()
+    assert(h.menu.title:find("Renamed", 1, true))
+    t:deleteCharacter(a); last().ok_callback(); eq(h.menu.closed, true); eq(count(t), 0)
+end)
