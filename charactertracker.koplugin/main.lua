@@ -27,9 +27,11 @@ local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
-local json = require("json")
 local _ = require("gettext")
 local T = require("ffi/util").template
+local Utf8Proc = require("ffi/utf8proc")
+local Model = require("model")
+local Storage = require("storage")
 
 local CharacterTracker = WidgetContainer:extend{
     name = "charactertracker",
@@ -172,7 +174,7 @@ end
 
 local function normalizeName(name)
     if type(name) ~= "string" then return "" end
-    return trim(name):lower()
+    return Utf8Proc.lowercase(trim(name))
 end
 
 --- Get plain text from a note (supports legacy table format and current string format).
@@ -240,6 +242,11 @@ function CharacterTracker:init()
     self._positions = nil
     self._series_dir = nil
     self._series_cache = nil
+    self._load_error = nil
+    self._data_candidates = nil
+    self._new_database = false
+    self._save_generation = 0
+    self._view_refresh = {}
 end
 
 function CharacterTracker:onDispatcherRegisterActions()
@@ -318,9 +325,27 @@ end
 function CharacterTracker:getSeriesDir()
     if self._series_dir then return self._series_dir end
     local dir = DataStorage:getDataDir() .. "/character_tracker"
-    lfs.mkdir(dir)
     self._series_dir = dir
     return dir
+end
+
+--- Supported custom-sidecar locations, followed by older per-book locations.
+--- Reading tries every location, but never skips a damaged/unreadable database.
+function CharacterTracker:getBookDataCandidates()
+    if not self.ui.document then return {} end
+    local doc_path = self.ui.document.file
+    local paths, seen = {}, {}
+    local function add(dir)
+        if dir and dir ~= "" then
+            local path = dir .. "/characters.json"
+            if not seen[path] then paths[#paths + 1] = path; seen[path] = true end
+        end
+    end
+    for _, dir in ipairs(DocSettings:getCustomLocationCandidates(doc_path)) do add(dir) end
+    add(DocSettings:getSidecarDir(doc_path))
+    add(DocSettings:getSidecarDir(doc_path, "doc"))
+    add(DocSettings:getSidecarDir(doc_path, "dir"))
+    return paths
 end
 
 function CharacterTracker:getSeriesName()
@@ -328,9 +353,10 @@ function CharacterTracker:getSeriesName()
     return self.ui.doc_settings:readSetting("character_tracker_series")
 end
 
-function CharacterTracker:setSeriesName(name)
+function CharacterTracker:setSeriesName(name, explicit_path)
     if not self.ui.doc_settings then return end
     self.ui.doc_settings:saveSetting("character_tracker_series", name)
+    self.ui.doc_settings:saveSetting("character_tracker_series_path", name and explicit_path or nil)
     -- Invalidate cached path so it recalculates
     self.data_file = nil
     self._series_cache = nil
@@ -379,7 +405,7 @@ function CharacterTracker:showDisplaySettings()
                     if not self:saveDisplaySettings() then return end
                     self.character_list_cache = nil
                     self._list_dirty = true
-                    handle.refresh()
+                    self:refreshViews()
                 end,
             }
         end
@@ -397,23 +423,16 @@ function CharacterTracker:getDataFilePath()
     if self.data_file then return self.data_file end
     local series = self:getSeriesName()
     if series and series ~= "" then
+        self._data_candidates = nil
         local dir = self:getSeriesDir()
-        local path = dir .. "/" .. seriesFileName(series)
-        -- Fall back to a file created by the old (lossy) sanitizer, so
-        -- existing series keep working after the encoding change.
-        if lfs.attributes(path, "mode") ~= "file" then
-            local legacy_name = series:gsub("[^%w%s%-_]", ""):gsub("%s+", "_")
-            local legacy_path = dir .. "/" .. legacy_name .. ".json"
-            if lfs.attributes(legacy_path, "mode") == "file" then
-                path = legacy_path
-            end
-        end
+        -- Only a picker-selected legacy path may override reversible encoding.
+        -- Never guess a lossy sanitized filename for an arbitrary new name.
+        local path = self.ui.doc_settings and self.ui.doc_settings:readSetting("character_tracker_series_path")
+            or dir .. "/" .. seriesFileName(series)
         self.data_file = path
     else
-        if not self.ui.document then return nil end
-        local doc_path = self.ui.document.file
-        local sidecar_dir = DocSettings:getSidecarDir(doc_path)
-        self.data_file = sidecar_dir .. "/" .. "characters.json"
+        self._data_candidates = self:getBookDataCandidates()
+        self.data_file = self._data_candidates[1]
     end
     return self.data_file
 end
@@ -455,6 +474,24 @@ function CharacterTracker:ensureIndexes()
     if self._rel_index_dirty then self:rebuildRelationshipIndex() end
 end
 
+local function indexCharacterNames(lookup, char)
+    local seen = {}
+    local function indexName(key)
+        if key == "" or seen[key] then return end
+        seen[key] = true
+        local matches = lookup[key]
+        if not matches then
+            matches = {}
+            lookup[key] = matches
+        end
+        matches[#matches + 1] = char
+    end
+    indexName(cachedNameKey(char))
+    for _, alias in ipairs(char.aliases or {}) do
+        indexName(normalizeName(alias))
+    end
+end
+
 function CharacterTracker:rebuildNameIndex()
     self.character_lookup = {}
     self.character_by_id = {}
@@ -462,31 +499,27 @@ function CharacterTracker:rebuildNameIndex()
         if char.id then
             self.character_by_id[char.id] = char
         end
-        local own_key = cachedNameKey(char)
-        if own_key ~= "" then
-            self.character_lookup[own_key] = char
-        end
-        local aliases = char.aliases
-        if aliases then
-            for _j = 1, #aliases do
-                local alias_key = normalizeName(aliases[_j])
-                if alias_key ~= "" then
-                    self.character_lookup[alias_key] = char
-                end
-            end
-        end
+        indexCharacterNames(self.character_lookup, char)
     end
     self._name_index_dirty = false
 end
 
 --- Resolve the object a relationship points to (id first, legacy name next).
 function CharacterTracker:resolveRelationshipTarget(rel)
-    if rel.target_id and self.character_by_id then
-        local target = self.character_by_id[rel.target_id]
-        if target then return target end
+    if rel.target_id then
+        -- An explicit but missing ID must not rebind to an unrelated namesake.
+        return self.character_by_id and self.character_by_id[rel.target_id]
     end
     if rel.target and self.character_lookup then
-        return self.character_lookup[normalizeName(rel.target)]
+        local matches = self.character_lookup[normalizeName(rel.target)] or {}
+        local found
+        for _, candidate in ipairs(matches) do
+            if not rel.target_type or getEntityType(candidate) == rel.target_type then
+                if found then return nil end
+                found = candidate
+            end
+        end
+        return found
     end
     return nil
 end
@@ -539,12 +572,87 @@ end
 
 --- Flag an edit: invalidate the right indexes and schedule a debounced write.
 function CharacterTracker:markDirty(kind)
+    if not self:canMutate() then return nil, self._load_error end
     self:invalidateIndexes(kind)
     self._dirty = true
     self:scheduleSave()
+    self:refreshViews()
+    return true
+end
+
+-- Own listeners by the widget actually shown, not by success-only save callbacks.
+-- UIManager:close sends CloseWidget even when close_callback is not called.
+function CharacterTracker:watchView(widget, refresh, on_close)
+    self._view_refresh[widget] = refresh
+    local previous = widget.onCloseWidget
+    local closed = false
+    widget.onCloseWidget = function(w, ...)
+        if closed then return end
+        closed = true
+        self._view_refresh[w] = nil
+        if previous then previous(w, ...) end
+        if on_close then on_close() end
+    end
+end
+
+function CharacterTracker:refreshViews()
+    local pending = {}
+    for widget, refresh in pairs(self._view_refresh) do
+        pending[#pending + 1] = { widget, refresh }
+    end
+    for _, entry in ipairs(pending) do
+        if self._view_refresh[entry[1]] then entry[2]() end
+    end
+end
+
+function CharacterTracker:canEditObject(object)
+    return self:canMutate() and self:getCharacterIndex(object) ~= nil
+end
+
+function CharacterTracker:currentObject(id)
+    self:ensureIndexes()
+    return self.character_by_id[id]
+end
+
+-- Edges are identified by reference, never by a delayed numeric row index.
+function CharacterTracker:relationshipIndex(object, edge)
+    if not self:getCharacterIndex(object) then return end
+    for i, current in ipairs(object.relationships or {}) do
+        if current == edge then return i end
+    end
+end
+
+-- Notes and aliases may be strings (including duplicate legacy notes), so reject
+-- a delayed selection if its collection changed rather than guess its identity.
+function CharacterTracker:itemSelection(object, field, index)
+    local collection, snapshot = object[field] or {}, {}
+    for i, value in ipairs(collection) do snapshot[i] = value end
+    return function()
+        if not self:getCharacterIndex(object) or object[field] ~= collection
+            or #collection ~= #snapshot then return false end
+        for i, value in ipairs(snapshot) do
+            if collection[i] ~= value then return false end
+        end
+        return index == nil or collection[index] ~= nil
+    end
+end
+
+--- Guard core mutators AND delayed dialog callbacks, not merely visible buttons.
+function CharacterTracker:canMutate()
+    if not self._load_error then return true end
+    self:showStorageError(self._load_error)
+    return nil, self._load_error
+end
+
+function CharacterTracker:showStorageError(err)
+    logger.warn("CharacterTracker:", err)
+    UIManager:show(InfoMessage:new{
+        text = T(_("Object database error:\n%1\n\nNo data was overwritten. Check storage permissions or restore a valid database, then reopen the book."), tostring(err)),
+    })
 end
 
 function CharacterTracker:cancelScheduledSave()
+    self._save_generation = (self._save_generation or 0) + 1
     if self._save_scheduled and self._scheduled_save then
         UIManager:unschedule(self._scheduled_save)
     end
@@ -553,9 +661,12 @@ function CharacterTracker:cancelScheduledSave()
 end
 
 function CharacterTracker:scheduleSave()
+    if self._load_error then return nil, self._load_error end
     if self._save_scheduled then return end
+    local generation = self._save_generation or 0
     self._save_scheduled = true
     self._scheduled_save = function()
+        if generation ~= (self._save_generation or 0) then return end
         self._save_scheduled = false
         self._scheduled_save = nil
         self:saveData()
@@ -564,6 +675,10 @@ function CharacterTracker:scheduleSave()
 end
 
 function CharacterTracker:loadData()
+    self:cancelScheduledSave()
+    self._dirty = false
+    self._load_error = nil
+    self._new_database = false
     self.characters = {}
     self.characters_sorted = false
     self._positions = nil
@@ -572,134 +687,81 @@ function CharacterTracker:loadData()
     self._list_dirty = true
 
     local path = self:getDataFilePath()
-    local f = io.open(path, "r")
+    local store = self.storage or Storage
+    local objects, status
     local series = self:getSeriesName()
-    if not f and (not series or series == "") then
-        local legacy_path = self.ui.document.file .. ".characters.json"
-        f = io.open(legacy_path, "r")
-        if f then path = legacy_path end
+    local candidates = { path }
+    if self._data_candidates and (not series or series == "") then
+        candidates = Model.copy(self._data_candidates)
     end
-    if f then
-        local content = f:read("*all")
-        f:close()
-        if content and content ~= "" then
-            local ok, data = pcall(json.decode, content)
-            if ok and type(data) == "table" then
-                self.characters = data
-            else
-                logger.warn("CharacterTracker: failed to parse", path)
-            end
+    if self.ui.document and (not series or series == "") then
+        candidates[#candidates + 1] = self.ui.document.file .. ".characters.json"
+    end
+    if not path then status = "no database path" end
+    for _, candidate in ipairs(candidates) do
+        objects, status = store.read(candidate)
+        if not objects or status.source ~= "missing" then
+            path = candidate
+            break
         end
     end
-
-    if self:migrateData() then
-        -- Persist the upgraded format on the next flush.
-        self._dirty = true
-        self:scheduleSave()
+    if not objects then
+        self._load_error = tostring(status)
+    else
+        self.characters = objects
+        local changed, migration_err = self:migrateData()
+        if changed == nil then
+            self.characters = {}
+            self._load_error = tostring(migration_err)
+        else
+            self.data_file = path
+            self._new_database = status.source == "missing"
+            self._dirty = changed or status.changed or status.source == "backup"
+            if status.source == "backup" then
+                UIManager:show(InfoMessage:new{ text = T(_("Object database recovered from backup:\n%1"), status.warning) })
+            end
+            if self._dirty then self:scheduleSave() end
+        end
     end
+    self:invalidateIndexes()
     self:sortCharacters()
     self:ensureIndexes()
+    self:refreshViews()
+    if self._load_error then
+        self:showStorageError(self._load_error)
+        return nil, self._load_error
+    end
+    return true
 end
 
---- Bring older data files up to date: stable ids, relationships by id, notes
---- as plain strings. Returns true when something was rewritten.
+--- Validate and migrate a detached snapshot. Returns changed, or nil, error.
+--- Unresolved/ambiguous links and user metadata are preserved, never guessed.
 function CharacterTracker:migrateData()
-    local changed = false
-    local seen_ids = {}
-    local cleaned = {}
-
-    for _i, char in ipairs(self.characters) do
-        if type(char) == "table" then
-            if type(char.name) ~= "string" or char.name == "" then
-                char.name = tostring(char.name or "?")
-                changed = true
-            end
-            if type(char.entity_type) ~= "string" or not ENTITY_LABELS[char.entity_type] then
-                char.entity_type = "character"
-                changed = true
-            end
-            if type(char.id) ~= "string" or char.id == "" or seen_ids[char.id] then
-                char.id = self:newId()
-                changed = true
-            end
-            seen_ids[char.id] = true
-
-            if type(char.aliases) ~= "table" then
-                char.aliases = {}
-                changed = true
-            end
-            for i = #char.aliases, 1, -1 do
-                if type(char.aliases[i]) ~= "string" then
-                    table.remove(char.aliases, i)
-                    changed = true
-                end
-            end
-
-            if type(char.notes) ~= "table" then
-                char.notes = {}
-                changed = true
-            end
-            for i, note in ipairs(char.notes) do
-                if type(note) == "table" then
-                    char.notes[i] = getNoteText(note)
-                    changed = true
-                end
-            end
-
-            if type(char.relationships) ~= "table" then
-                char.relationships = {}
-                changed = true
-            end
-
-            local rating = tonumber(char.rating) or 0
-            if char.rating ~= rating then
-                char.rating = rating
-                changed = true
-            end
-            if char.role == nil then
-                char.role = ""
-                changed = true
-            end
-
-            cleaned[#cleaned + 1] = char
-        else
-            changed = true
-        end
-    end
-    if #cleaned ~= #self.characters then
-        self.characters = cleaned
-        changed = true
+    local normalized, changed = Model.normalize(self.characters)
+    if not normalized then return nil, changed end
+    if changed then
+        self.characters = normalized
+        self._positions = nil
     end
 
     -- The name index is needed to resolve legacy relationships by name.
     self:rebuildNameIndex()
 
     for _i, char in ipairs(self.characters) do
-        local kept = {}
         local rels = char.relationships
         for _j = 1, #rels do
             local rel = rels[_j]
-            if type(rel) == "table" and type(rel.type) == "string" then
-                local target = self:resolveRelationshipTarget(rel)
-                if target and target.id ~= char.id then
-                    if rel.target_id ~= target.id or rel.target ~= nil then
-                        changed = true
-                    end
-                    kept[#kept + 1] = { target_id = target.id, type = rel.type }
-                elseif rel.target and rel.target ~= "" then
-                    -- Dangling name: keep it for display until it resolves.
-                    if rel.target_id ~= nil then changed = true end
-                    kept[#kept + 1] = { target = rel.target, type = rel.type }
-                else
-                    changed = true
-                end
-            else
+            local target = self:resolveRelationshipTarget(rel)
+            if target and target ~= char and (rel.target_id ~= target.id or rel.target ~= nil) then
+                rel.target_id = target.id
+                rel.target = nil
                 changed = true
             end
         end
-        char.relationships = kept
     end
 
+    -- Snapshot replacement also invalidates relationship entries holding old references.
+    self._rel_index_dirty = true
     if changed then
         self._name_index_dirty = true
         self._rel_index_dirty = true
@@ -708,164 +770,147 @@ function CharacterTracker:migrateData()
     return changed
 end
 
---- Atomic-ish write: the JSON is written to a temporary file first, then
---- renamed over the real one, so a crash mid-write cannot truncate the data.
+--- Checked storage; failed writes retain dirty state and never reorder the UI model.
 function CharacterTracker:saveData(force)
-    if not self._dirty and not force then return end
     self:cancelScheduledSave()
-
-    self:sortCharacters()
+    if self._load_error then return nil, self._load_error end
+    if not self._dirty and not force then return true end
     local path = self:getDataFilePath()
-    if not path then return end
-    local ok, content = pcall(json.encode, self.characters)
-    if not ok then
-        logger.warn("CharacterTracker: failed to encode data")
-        return
-    end
-
-    local tmp = path .. ".tmp"
-    local f = io.open(tmp, "w")
-    if not f then
-        logger.warn("CharacterTracker: cannot write", tmp)
-        return
-    end
-    local written = f:write(content)
-    f:close()
-    if not written then
-        os.remove(tmp)
-        logger.warn("CharacterTracker: short write", tmp)
-        return
-    end
-
-    -- os.rename() is atomic on POSIX but fails on FAT when the target exists.
-    local saved = os.rename(tmp, path)
-    if not saved then
-        os.remove(path)
-        saved = os.rename(tmp, path)
-    end
-    if not saved then
-        -- Last resort: direct (non-atomic) write.
-        local direct = io.open(path, "w")
-        if direct then
-            saved = direct:write(content)
-            direct:close()
+    local store = self.storage or Storage
+    local saved, err = store.write(path, self.characters)
+    -- Only a genuinely new per-book database may move to another supported
+    -- sidecar. Existing unreadable/damaged files must not become shadow copies.
+    if not saved and self._new_database and self._data_candidates then
+        for _, candidate in ipairs(self._data_candidates) do
+            if candidate ~= path then
+                local existing, status = store.read(candidate)
+                if not existing or status.source ~= "missing" then
+                    err = "fallback database is not missing: " .. candidate
+                    break
+                end
+                saved, err = store.write(candidate, self.characters)
+                if saved then path = candidate; break end
+            end
         end
-        os.remove(tmp)
     end
     if not saved then
-        logger.warn("CharacterTracker: failed to save", path)
-        return
+        self._dirty = true
+        self:showStorageError(err)
+        return nil, err
     end
-
+    self.data_file = path
+    self._new_database = false
     self._dirty = false
     self._series_cache = nil
+    return true
 end
 
 --- Load characters from a specific file path (helper for merging)
 function CharacterTracker:loadCharactersFromFile(path)
-    local f = io.open(path, "r")
-    if not f then return {} end
-    local content = f:read("*all")
-    f:close()
-    if not content or content == "" then return {} end
-    local ok, data = pcall(json.decode, content)
-    if ok and type(data) == "table" then return data end
-    return {}
+    return (self.storage or Storage).read(path)
 end
 
---- Merge characters from source into current list (avoids duplicates by name)
+--- Complete, typed import; failure leaves the active graph untouched.
 function CharacterTracker:mergeCharacters(source_chars)
-    self:ensureIndexes()
-    local merged_count = 0
-    local id_map = {}
-    local added = {}
-
-    for _i, src in ipairs(source_chars) do
-        local existing = self:getCharacterByName(src.name)
-        if existing then
-            if src.id then id_map[src.id] = existing.id end
-            -- Merge aliases
-            if src.aliases then
-                if not existing.aliases then existing.aliases = {} end
-                local existing_aliases = {}
-                for _j, existing_alias in ipairs(existing.aliases) do
-                    existing_aliases[normalizeName(existing_alias)] = true
-                end
-                for _j, alias in ipairs(src.aliases) do
-                    local alias_key = normalizeName(alias)
-                    if alias_key ~= "" and not existing_aliases[alias_key] then
-                        existing.aliases[#existing.aliases + 1] = alias
-                        existing_aliases[alias_key] = true
-                    end
-                end
-            end
-            -- Merge notes (avoid exact duplicates)
-            if src.notes then
-                if not existing.notes then existing.notes = {} end
-                local existing_notes = {}
-                for _j, existing_note in ipairs(existing.notes) do
-                    existing_notes[getNoteText(existing_note)] = true
-                end
-                for _j, note in ipairs(src.notes) do
-                    local note_text = getNoteText(note)
-                    if note_text ~= "" and not existing_notes[note_text] then
-                        existing.notes[#existing.notes + 1] = note
-                        existing_notes[note_text] = true
-                    end
-                end
-            end
-        else
-            -- New character: keep its id unless it already exists here.
-            local old_id = src.id
-            if not old_id or old_id == "" or self.character_by_id[old_id] then
-                src.id = self:newId()
-            end
-            if old_id then id_map[old_id] = src.id end
-
-            self.characters[#self.characters + 1] = src
-            local own_key = cachedNameKey(src)
-            if own_key ~= "" then
-                self.character_lookup[own_key] = src
-            end
-            self.character_by_id[src.id] = src
-            if src.aliases then
-                for _j, alias in ipairs(src.aliases) do
-                    local alias_key = normalizeName(alias)
-                    if alias_key ~= "" then
-                        self.character_lookup[alias_key] = src
-                    end
-                end
-            end
-            added[#added + 1] = src
-            merged_count = merged_count + 1
-        end
-    end
-
-    -- Relationships inside the imported characters still reference the ids
-    -- they had in the source database; remap them to the ids used here.
-    for _i, char in ipairs(added) do
-        if char.relationships then
-            for _j, rel in ipairs(char.relationships) do
-                if rel.target_id and id_map[rel.target_id] then
-                    rel.target_id = id_map[rel.target_id]
-                end
-            end
-        end
-    end
-
+    if not self:canMutate() then return nil, self._load_error end
+    local merged, count = Model.import(self.characters, source_chars, normalizeName)
+    if not merged then return nil, count end
+    self.characters = merged
     self.characters_sorted = false
     self._positions = nil
     self:markDirty("all")
-    return merged_count
+    return count
+end
+
+--- Explicit fusion is guarded here as well as in the picker. Snapshot replacement
+--- deliberately makes every previously captured object stale.
+function CharacterTracker:mergeObjects(survivor, absorbed, on_done)
+    if not self:canMutate() then return nil, self._load_error end
+    if not self:getCharacterIndex(survivor) or not self:getCharacterIndex(absorbed) then
+        return nil, "Cannot merge a stale object"
+    end
+    local merged, err = Model.merge(self.characters, survivor.id, absorbed.id, normalizeName)
+    if not merged then return nil, err end
+    self.characters = merged
+    self.characters_sorted = false
+    self._positions = nil
+    self.character_list_cache = nil
+    self:markDirty("all")
+    local saved
+    saved, err = self:saveData()
+    if not saved then return nil, err end
+    if on_done then
+        for _, object in ipairs(merged) do
+            if object.id == survivor.id then on_done(object); break end
+        end
+    end
+    return true
+end
+
+function CharacterTracker:cycleEntityType(object, on_done)
+    if not self:canMutate() then return nil, self._load_error end
+    local object_index = self:getCharacterIndex(object)
+    if not object_index then return nil, "Cannot change a stale object" end
+    local next_type = { character = "location", location = "faction", faction = "character" }
+    local new_type = next_type[getEntityType(object)] or "location"
+    local proposed = Model.copy(self.characters)
+    proposed[object_index].entity_type = new_type
+    local resolved = {}
+    -- Preserve original graph identities before changing the typed-name lookup.
+    -- Preflight the entire graph first: an unsafe unresolved/ambiguous edge must
+    -- not leave earlier edges partially canonicalized when the action is rejected.
+    for _, source in ipairs(self.characters) do
+        for _, edge in ipairs(source.relationships or {}) do
+            if not edge.target_id and edge.target then
+                local before = Model.find(self.characters, edge.target, edge.target_type, normalizeName)
+                if #before == 1 then
+                    resolved[#resolved + 1] = { edge = edge, id = before[1].id }
+                else
+                    local after = Model.find(proposed, edge.target, edge.target_type, normalizeName)
+                    local original_ids = {}
+                    for _, candidate in ipairs(before) do original_ids[candidate.id] = true end
+                    if #before ~= #after then
+                        return nil, "Type change would alter unresolved relationship: " .. edge.target
+                    end
+                    for _, candidate in ipairs(after) do
+                        if not original_ids[candidate.id] then
+                            return nil, "Type change would alter ambiguous relationship: " .. edge.target
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for _, entry in ipairs(resolved) do
+        entry.edge.target_id, entry.edge.target = entry.id, nil
+    end
+    object.entity_type = new_type
+    self.character_list_cache = nil
+    self:markDirty("all")
+    local saved, err = self:saveData()
+    if not saved then return nil, err end
+    if on_done then on_done(object) end
+    return true
 end
 
 -- ============================================================
 -- HELPERS
 -- ============================================================
 
-function CharacterTracker:getCharacterByName(name)
+function CharacterTracker:getCharactersByName(name, entity_type)
     self:ensureIndexes()
-    return self.character_lookup[normalizeName(name)]
+    local matches = {}
+    for _, candidate in ipairs(self.character_lookup[normalizeName(name)] or {}) do
+        if not entity_type or getEntityType(candidate) == entity_type then
+            matches[#matches + 1] = candidate
+        end
+    end
+    return matches
+end
+
+function CharacterTracker:getCharacterByName(name, entity_type)
+    local matches = self:getCharactersByName(name, entity_type)
+    if #matches == 1 then return matches[1] end
 end
 
 --- Position in self.characters, cached in a weak-keyed map so it stays O(1)
@@ -893,12 +938,13 @@ end
 -- ============================================================
 
 function CharacterTracker:addEntity(name, note, entity_type, callback)
+    if not self:canMutate() then return nil, self._load_error end
     if not ENTITY_LABELS[entity_type] then
         error("Unsupported entity type: " .. tostring(entity_type))
     end
-    local existing = self:getCharacterByName(name)
-    if existing then
-        self:showCharacterDetail(existing)
+    local matches = self:getCharactersByName(name, entity_type)
+    if #matches > 0 then
+        self:showObjectCandidates(matches)
         return
     end
 
@@ -991,16 +1037,20 @@ function CharacterTracker:showAddEntityDialog(entity_type, preselected_name, cal
 end
 
 function CharacterTracker:showNotesManager(character, on_close)
+    if not self:getCharacterIndex(character) then return end
+    local object_id = character.id
     local handle
     local function buildItems()
+        character = self:currentObject(object_id)
+        if not character then if handle then handle.close() end; return {} end
         local items = {}
+        local selected = self:itemSelection(character, "notes")
         for i, note in ipairs(character.notes or {}) do
             local note_text = getNoteText(note)
-            local short = note_text
-            if #short > 60 then short = short:sub(1, 57) .. "..." end
             items[#items + 1] = {
-                text = short,
+                text = note_text,
                 callback = function()
+                    if not selected() then return end
                     self:showNoteActionsDialog(character, i, handle.refresh)
                 end,
             }
@@ -1015,25 +1065,30 @@ function CharacterTracker:showNotesManager(character, on_close)
         return items
     end
 
-    handle = self:showMenu(T(_("Notes - %1"), character.name), buildItems, on_close)
+    handle = self:showMenu(function()
+        local current = self:currentObject(object_id)
+        return T(_("Notes - %1"), current and current.name or "")
+    end, buildItems, on_close)
+    return handle
 end
 
 function CharacterTracker:showNoteActionsDialog(character, note_index, on_done)
+    if not self:getCharacterIndex(character) then return end
+    local selected = self:itemSelection(character, "notes", note_index)
     local note = character.notes and character.notes[note_index]
     if not note then return end
     local note_text = getNoteText(note)
-    local short = note_text
-    if #short > 60 then short = short:sub(1, 57) .. "..." end
 
     local dialog
     dialog = ButtonDialog:new{
-        title = short,
+        title = note_text,
         buttons = {
             {
                 {
                     text = _("Edit"),
                     callback = function()
                         UIManager:close(dialog)
+                        if not selected() then return end
                         self:showEditNoteDialog(character, note_index, on_done)
                     end,
                 },
@@ -1041,6 +1096,7 @@ function CharacterTracker:showNoteActionsDialog(character, note_index, on_done)
                     text = _("Delete"),
                     callback = function()
                         UIManager:close(dialog)
+                        if not selected() then return end
                         self:confirmDeleteNote(character, note_index, on_done)
                     end,
                 },
@@ -1061,6 +1117,7 @@ function CharacterTracker:showNoteActionsDialog(character, note_index, on_done)
 end
 
 function CharacterTracker:showAddNoteDialog(character, on_done)
+    if not self:getCharacterIndex(character) then return end
     local dialog
     dialog = InputDialog:new{
         title = T(_("Add note to '%1'"), character.name),
@@ -1082,6 +1139,7 @@ function CharacterTracker:showAddNoteDialog(character, on_done)
                         UIManager:close(dialog)
                         if text == "" then return end
 
+                        if not self:canEditObject(character) then return end
                         character.notes = character.notes or {}
                         character.notes[#character.notes + 1] = text
                         self:markDirty()
@@ -1100,6 +1158,8 @@ function CharacterTracker:showAddNoteDialog(character, on_done)
 end
 
 function CharacterTracker:showEditNoteDialog(character, note_index, on_done)
+    if not self:getCharacterIndex(character) then return end
+    local selected = self:itemSelection(character, "notes", note_index)
     if not (character.notes and character.notes[note_index]) then return end
     local old_text = getNoteText(character.notes[note_index])
 
@@ -1124,6 +1184,7 @@ function CharacterTracker:showEditNoteDialog(character, note_index, on_done)
                         UIManager:close(dialog)
                         if text == "" then return end
 
+                        if not self:canEditObject(character) or not selected() then return end
                         character.notes[note_index] = text
                         self:markDirty()
                         UIManager:show(InfoMessage:new{
@@ -1141,15 +1202,16 @@ function CharacterTracker:showEditNoteDialog(character, note_index, on_done)
 end
 
 function CharacterTracker:confirmDeleteNote(character, note_index, on_done)
+    if not self:getCharacterIndex(character) then return end
+    local selected = self:itemSelection(character, "notes", note_index)
     if not (character.notes and character.notes[note_index]) then return end
     local note_text = getNoteText(character.notes[note_index])
-    local short = note_text
-    if #short > 50 then short = short:sub(1, 47) .. "..." end
 
     UIManager:show(ConfirmBox:new{
-        text = T(_("Delete note?\n\n\"%1\""), short),
+        text = T(_("Delete note?\n\n\"%1\""), note_text),
         ok_text = _("Delete"),
         ok_callback = function()
+            if not self:canEditObject(character) or not selected() then return end
             table.remove(character.notes, note_index)
             self:markDirty()
             UIManager:show(InfoMessage:new{
@@ -1162,19 +1224,23 @@ function CharacterTracker:confirmDeleteNote(character, note_index, on_done)
 end
 
 function CharacterTracker:showAliasManager(character, on_close)
+    if not self:canEditObject(character) then return end
+    local object_id = character.id
     if not character.aliases then
         character.aliases = {}
     end
 
     local handle
     local function buildItems()
+        character = self:currentObject(object_id)
+        if not character then if handle then handle.close() end; return {} end
         local items = {}
+        local selected = self:itemSelection(character, "aliases")
         for i, alias in ipairs(character.aliases) do
-            local short = alias
-            if #short > 50 then short = short:sub(1, 47) .. "..." end
             items[#items + 1] = {
-                text = short,
+                text = alias,
                 callback = function()
+                    if not selected() then return end
                     self:showAliasActionsDialog(character, i, handle.refresh)
                 end,
             }
@@ -1189,10 +1255,16 @@ function CharacterTracker:showAliasManager(character, on_close)
         return items
     end
 
-    handle = self:showMenu(T(_("Aliases - %1"), character.name), buildItems, on_close)
+    handle = self:showMenu(function()
+        local current = self:currentObject(object_id)
+        return T(_("Aliases - %1"), current and current.name or "")
+    end, buildItems, on_close)
+    return handle
 end
 
 function CharacterTracker:showAliasActionsDialog(character, alias_index, on_done)
+    if not self:getCharacterIndex(character) then return end
+    local selected = self:itemSelection(character, "aliases", alias_index)
     local alias = character.aliases[alias_index]
     if not alias then return end
 
@@ -1205,6 +1277,7 @@ function CharacterTracker:showAliasActionsDialog(character, alias_index, on_done
                     text = _("Edit"),
                     callback = function()
                         UIManager:close(dialog)
+                        if not selected() then return end
                         self:showEditAliasDialog(character, alias_index, on_done)
                     end,
                 },
@@ -1212,6 +1285,7 @@ function CharacterTracker:showAliasActionsDialog(character, alias_index, on_done
                     text = _("Delete"),
                     callback = function()
                         UIManager:close(dialog)
+                        if not selected() then return end
                         self:confirmDeleteAlias(character, alias_index, on_done)
                     end,
                 },
@@ -1233,15 +1307,15 @@ end
 
 --- Check if an alias is already used by another character
 function CharacterTracker:isAliasOrNameTaken(text, exclude_character)
-    self:ensureIndexes()
-    local taken_by = self.character_lookup[normalizeName(text)]
-    if taken_by and taken_by ~= exclude_character then
-        return taken_by.name
+    local entity_type = exclude_character and getEntityType(exclude_character)
+    for _, taken_by in ipairs(self:getCharactersByName(text, entity_type)) do
+        if taken_by ~= exclude_character then return taken_by.name end
     end
     return nil
 end
 
 function CharacterTracker:showAddAliasDialog(character, on_done)
+    if not self:getCharacterIndex(character) then return end
     local dialog
     dialog = InputDialog:new{
         title = T(_("Add alias for '%1'"), character.name),
@@ -1262,6 +1336,7 @@ function CharacterTracker:showAddAliasDialog(character, on_done)
                         local alias = dialog:getInputText():match("^%s*(.-)%s*$")
                         UIManager:close(dialog)
                         if alias == "" then return end
+                        if not self:canEditObject(character) then return end
 
                         local alias_key = normalizeName(alias)
                         if alias_key == cachedNameKey(character) then
@@ -1310,6 +1385,8 @@ function CharacterTracker:showAddAliasDialog(character, on_done)
 end
 
 function CharacterTracker:showEditAliasDialog(character, alias_index, on_done)
+    if not self:getCharacterIndex(character) then return end
+    local selected = self:itemSelection(character, "aliases", alias_index)
     local old_alias = character.aliases[alias_index]
     local dialog
     dialog = InputDialog:new{
@@ -1331,9 +1408,16 @@ function CharacterTracker:showEditAliasDialog(character, alias_index, on_done)
                         local alias = dialog:getInputText():match("^%s*(.-)%s*$")
                         UIManager:close(dialog)
                         if alias == "" then return end
+                        if not self:canEditObject(character) or not selected() then return end
 
                         local alias_key = normalizeName(alias)
                         -- Check for duplicates (exclude current value)
+                        if alias_key == cachedNameKey(character) then
+                            UIManager:show(InfoMessage:new{
+                                text = _("Alias cannot be the object's name."),
+                            })
+                            return
+                        end
                         if alias_key ~= normalizeName(old_alias) then
                             local taken_by = self:isAliasOrNameTaken(alias, character)
                             if taken_by then
@@ -1370,12 +1454,15 @@ function CharacterTracker:showEditAliasDialog(character, alias_index, on_done)
 end
 
 function CharacterTracker:confirmDeleteAlias(character, alias_index, on_done)
+    if not self:getCharacterIndex(character) then return end
+    local selected = self:itemSelection(character, "aliases", alias_index)
     local alias = character.aliases[alias_index]
     if not alias then return end
     UIManager:show(ConfirmBox:new{
         text = T(_("Delete alias '%1'?"), alias),
         ok_text = _("Delete"),
         ok_callback = function()
+            if not self:canEditObject(character) or not selected() then return end
             table.remove(character.aliases, alias_index)
             self:markDirty("names")
             UIManager:show(InfoMessage:new{
@@ -1392,25 +1479,29 @@ end
 -- ============================================================
 
 function CharacterTracker:showRelationshipManager(character, on_close)
+    if not self:canEditObject(character) then return end
+    local object_id = character.id
     if not character.relationships then
         character.relationships = {}
     end
 
     local handle
     local function buildItems()
+        character = self:currentObject(object_id)
+        if not character then if handle then handle.close() end; return {} end
         local items = {}
-        for i, rel in ipairs(character.relationships) do
+        for _i, rel in ipairs(character.relationships) do
             local label = getRelationshipLabel(rel.type)
             local target_name = self:getRelationshipTargetName(rel)
-            local display = target_name .. " (" .. label .. ")"
-            if #display > 50 then display = display:sub(1, 47) .. "..." end
+            local display = "→ " .. target_name .. " (" .. label .. ")"
             local target = self:resolveRelationshipTarget(rel)
-            local relationship_index = i
+            local source, edge = character, rel
             items[#items + 1] = {
                 text = display,
                 shortcut = target and getEntityIcon(target),
                 callback = function()
-                    self:showRelationshipActionsDialog(character, relationship_index, handle.refresh)
+                    local index = self:relationshipIndex(source, edge)
+                    if index then self:showRelationshipActionsDialog(source, index, handle.refresh) end
                 end,
             }
         end
@@ -1419,17 +1510,14 @@ function CharacterTracker:showRelationshipManager(character, on_close)
             local label = getRelationshipLabel(rel.type)
             local source_name = self:getRelationshipSourceName(rel)
             local display = "← " .. source_name .. " (" .. label .. ")"
-            if #display > 50 then display = display:sub(1, 47) .. "..." end
             local source = self.character_by_id[rel.source_id]
-            local relationship_index = rel.relationship_index
+            local edge = source and source.relationships[rel.relationship_index]
             items[#items + 1] = {
                 text = display,
                 shortcut = source and getEntityIcon(source),
                 callback = function()
-                    if source and source.relationships
-                        and source.relationships[relationship_index] then
-                        self:showRelationshipActionsDialog(source, relationship_index, handle.refresh)
-                    end
+                    local index = source and self:relationshipIndex(source, edge)
+                    if index then self:showRelationshipActionsDialog(source, index, handle.refresh) end
                 end,
             }
         end
@@ -1443,10 +1531,15 @@ function CharacterTracker:showRelationshipManager(character, on_close)
         return items
     end
 
-    handle = self:showMenu(T(_("Relationships - %1"), character.name), buildItems, on_close)
+    handle = self:showMenu(function()
+        local current = self:currentObject(object_id)
+        return T(_("Relationships - %1"), current and current.name or "")
+    end, buildItems, on_close)
+    return handle
 end
 
 function CharacterTracker:showRelationshipActionsDialog(character, rel_index, on_done)
+    if not self:getCharacterIndex(character) then return end
     local rel = character.relationships[rel_index]
     if not rel then return end
     self:ensureIndexes()
@@ -1467,24 +1560,24 @@ function CharacterTracker:showRelationshipActionsDialog(character, rel_index, on
                 end,
             },
         }
-        if getEntityType(character) == getEntityType(target) then
-            buttons[#buttons + 1] = {
-                {
-                    text = _("Swap entities"),
-                    callback = function()
-                        UIManager:close(dialog)
-                        self:invertRelationship(character, rel_index, on_done)
-                    end,
-                },
-            }
-        end
+        buttons[#buttons + 1] = {
+            {
+                text = _("Invert"),
+                callback = function()
+                    UIManager:close(dialog)
+                    local index = self:relationshipIndex(character, rel)
+                    if index then self:invertRelationship(character, index, on_done) end
+                end,
+            },
+        }
     end
     buttons[#buttons + 1] = {
         {
             text = _("Delete"),
             callback = function()
                 UIManager:close(dialog)
-                self:confirmDeleteRelationship(character, rel_index, on_done)
+                local index = self:relationshipIndex(character, rel)
+                if index then self:confirmDeleteRelationship(character, index, on_done) end
             end,
         },
         {
@@ -1506,49 +1599,46 @@ end
 
 --- Step 1: pick a compatible target object
 function CharacterTracker:showAddRelationshipPicker(character, on_done)
-    local others = {}
-    for _i, char in ipairs(self.characters) do
-        if char ~= character and (getEntityType(character) == "character"
-            or getEntityType(char) == getEntityType(character)) then
-            others[#others + 1] = char
-        end
-    end
-
-    if #others == 0 then
-        local empty_message = _("No compatible objects to link. Add a character, location, or faction first.")
-        if getEntityType(character) == "location" then
-            empty_message = _("No other locations to link. Add a location first.")
-        elseif getEntityType(character) == "faction" then
-            empty_message = _("No other factions to link. Add a faction first.")
-        end
-        UIManager:show(InfoMessage:new{
-            text = empty_message,
-        })
-        return
-    end
-
+    if not self:canEditObject(character) then return end
+    local object_id = character.id
     local handle
-    handle = self:showMenu(T(_("Add link from '%1' to…"), character.name), function()
+    handle = self:showMenu(function()
+        local current = self:currentObject(object_id)
+        return T(_("Add link from '%1' to…"), current and current.name or "")
+    end, function()
+        character = self:currentObject(object_id)
+        if not character then if handle then handle.close() end; return {} end
+        self:sortCharacters()
+        local others = {}
+        for _i, char in ipairs(self.characters) do
+            if char ~= character and (getEntityType(character) == "character"
+                or getEntityType(char) == getEntityType(character)) then
+                others[#others + 1] = char
+            end
+        end
+
         local items = {}
         for _i, char in ipairs(others) do
-            local target = char
+            local source, target = character, char
             items[#items + 1] = {
                 text = target.name,
                 mandatory = getEntityLabel(target),
                 shortcut = getEntityIcon(target),
                 callback = function()
+                    if not self:canEditObject(source) or not self:getCharacterIndex(target) then return end
                     handle.close()
-                    local link_type = getEntityLinkType(character, target)
+                    local link_type = getEntityLinkType(source, target)
                     if link_type then
-                        self:addRelationship(character, target, link_type, on_done)
+                        self:addRelationship(source, target, link_type, on_done)
                     else
-                        self:showRelationshipTypePicker(character, target, on_done)
+                        self:showRelationshipTypePicker(source, target, on_done)
                     end
                 end,
             }
         end
         return items
     end)
+    return handle
 end
 
 --- Step 2: pick the relationship type
@@ -1603,7 +1693,7 @@ function CharacterTracker:showRelationshipTypePicker(character, target, on_done)
     })
 
     self._rel_type_picker = ButtonDialog:new{
-        title = T(_("'%1' is ___ of '%2'"), target.name, character.name),
+        title = T(_("'%1' is ___ of '%2'"), character.name, target.name),
         buttons = buttons,
         tap_close_callback = function() self._rel_type_picker = nil end,
     }
@@ -1642,6 +1732,10 @@ function CharacterTracker:showCustomRelationshipDialog(character, target, on_don
 end
 
 function CharacterTracker:addRelationship(character, target, rel_type, on_done)
+    if not self:canMutate() then return nil, self._load_error end
+    if not self:getCharacterIndex(character) or not self:getCharacterIndex(target) then
+        return nil, "Cannot link a stale object"
+    end
     if not character.relationships then
         character.relationships = {}
     end
@@ -1671,8 +1765,10 @@ function CharacterTracker:addRelationship(character, target, rel_type, on_done)
 end
 
 function CharacterTracker:invertRelationship(character, rel_index, on_done)
-    local rel = character.relationships[rel_index]
-    if not rel then return end
+    if not self:canMutate() then return nil, self._load_error end
+    if not self:getCharacterIndex(character) then return nil, "Cannot invert a stale object" end
+    local rel = (character.relationships or {})[rel_index]
+    if not rel then return nil, "Relationship no longer exists" end
 
     self:ensureIndexes()
     local target = self:resolveRelationshipTarget(rel)
@@ -1680,34 +1776,31 @@ function CharacterTracker:invertRelationship(character, rel_index, on_done)
         UIManager:show(InfoMessage:new{
             text = _("Cannot swap a relationship with an unknown object."),
         })
-        return
+        return nil, "Relationship target is unknown or ambiguous"
     end
-    if getEntityType(character) ~= getEntityType(target) then
-        UIManager:show(InfoMessage:new{
-            text = _("Only relationships between the same object type can be swapped."),
-        })
-        return
-    end
+    if target == character then return nil, "Cannot invert a self relationship" end
 
+    local reverse
     for _i, existing in ipairs(target.relationships or {}) do
         if existing.type == rel.type and self:resolveRelationshipTarget(existing) == character then
-            UIManager:show(InfoMessage:new{
-                text = T(_("Relationship already exists.")),
-            })
-            if on_done then on_done() end
-            return
+            reverse = existing
+            break
         end
     end
 
     if not target.relationships then
         target.relationships = {}
     end
-    target.relationships[#target.relationships + 1] = {
-        target_id = character.id,
-        type = rel.type,
-    }
+    if not reverse then
+        reverse = Model.copy(rel)
+        reverse.target_id, reverse.target, reverse.target_type = character.id, nil, nil
+        target.relationships[#target.relationships + 1] = reverse
+    end
     table.remove(character.relationships, rel_index)
+    self.character_list_cache = nil
     self:markDirty("rels")
+    local saved, err = self:saveData()
+    if not saved then return nil, err end
 
     UIManager:show(InfoMessage:new{
         text = T(_("Inverted: '%1' — %2 → '%3'"), target.name,
@@ -1715,9 +1808,11 @@ function CharacterTracker:invertRelationship(character, rel_index, on_done)
         timeout = 2,
     })
     if on_done then on_done() end
+    return true
 end
 
 function CharacterTracker:confirmDeleteRelationship(character, rel_index, on_done)
+    if not self:getCharacterIndex(character) then return end
     local rel = character.relationships[rel_index]
     if not rel then return end
     local label = getRelationshipLabel(rel.type)
@@ -1727,7 +1822,10 @@ function CharacterTracker:confirmDeleteRelationship(character, rel_index, on_don
             self:getRelationshipTargetName(rel), label),
         ok_text = _("Delete"),
         ok_callback = function()
-            table.remove(character.relationships, rel_index)
+            if not self:canEditObject(character) then return end
+            local index = self:relationshipIndex(character, rel)
+            if not index then return end
+            table.remove(character.relationships, index)
             self:markDirty("rels")
             UIManager:show(InfoMessage:new{
                 text = _("Relationship deleted."),
@@ -1745,23 +1843,23 @@ function CharacterTracker:getIncomingRelationships(character)
 end
 
 function CharacterTracker:deleteCharacter(character)
+    if not self:getCharacterIndex(character) then return end
     UIManager:show(ConfirmBox:new{
         text = T(_("Delete %1 '%2' and all associated data?"),
             getEntityLabel(character):lower(), character.name),
         ok_text = _("Delete"),
         ok_callback = function()
+            if not self:canMutate() then return end
             local idx = self:getCharacterIndex(character)
             if idx then
                 -- Also clean up relationships pointing to this character
-                local deleted_id = character.id
-                local deleted_key = cachedNameKey(character)
+                self:ensureIndexes()
                 for _i, char in ipairs(self.characters) do
                     local rels = char.relationships
                     if rels then
                         for j = #rels, 1, -1 do
                             local rel = rels[j]
-                            if rel.target_id == deleted_id
-                                or (rel.target and normalizeName(rel.target) == deleted_key) then
+                            if self:resolveRelationshipTarget(rel) == character then
                                 table.remove(rels, j)
                             end
                         end
@@ -1781,6 +1879,7 @@ function CharacterTracker:deleteCharacter(character)
 end
 
 function CharacterTracker:showRenameDialog(character, on_done)
+    if not self:getCharacterIndex(character) then return end
     local dialog
     dialog = InputDialog:new{
         title = T(_("Rename '%1'"), character.name),
@@ -1801,6 +1900,7 @@ function CharacterTracker:showRenameDialog(character, on_done)
                         local new_name = dialog:getInputText():match("^%s*(.-)%s*$")
                         UIManager:close(dialog)
                         if new_name == "" or new_name == character.name then return end
+                        if not self:canEditObject(character) then return end
 
                         -- Check if new name conflicts with existing character
                         local taken_by = self:isAliasOrNameTaken(new_name, character)
@@ -1851,6 +1951,7 @@ end
 -- ============================================================
 
 function CharacterTracker:showRatingDialog(character, on_done)
+    if not self:getCharacterIndex(character) then return end
     local buttons = {}
     local star_row = {}
     local dialog
@@ -1860,6 +1961,7 @@ function CharacterTracker:showRatingDialog(character, on_done)
             callback = function()
                 UIManager:close(dialog)
                 dialog = nil
+                if not self:canEditObject(character) then return end
                 character.rating = i
                 self:markDirty()
                 if on_done then on_done() end
@@ -1873,6 +1975,7 @@ function CharacterTracker:showRatingDialog(character, on_done)
             callback = function()
                 UIManager:close(dialog)
                 dialog = nil
+                if not self:canEditObject(character) then return end
                 character.rating = 0
                 self:markDirty()
                 if on_done then on_done() end
@@ -1896,6 +1999,7 @@ function CharacterTracker:showRatingDialog(character, on_done)
 end
 
 function CharacterTracker:showRoleDialog(character, on_done)
+    if not self:getCharacterIndex(character) then return end
     local buttons = {}
     local dialog
     for _i, role_def in ipairs(ROLES) do
@@ -1905,6 +2009,7 @@ function CharacterTracker:showRoleDialog(character, on_done)
                 callback = function()
                     UIManager:close(dialog)
                     dialog = nil
+                    if not self:canEditObject(character) then return end
                     character.role = role_def.key
                     self:markDirty()
                     if on_done then on_done() end
@@ -1987,86 +2092,125 @@ function CharacterTracker:buildCharacterDetailText(character)
 end
 
 function CharacterTracker:showCharacterDetail(character)
+    if not self:getCharacterIndex(character) then return end
+    local object_id = character.id
     local viewer
     local refresh
-    local buttons_table = {}
-    local display_buttons = {}
-    if self:isDisplayOptionVisible("rating") then
-        display_buttons[#display_buttons + 1] = {
-            text = "★ " .. _("Rate"),
-            callback = function()
-                self:showRatingDialog(character, refresh)
-            end,
-        }
-    end
-    if self:isDisplayOptionVisible("role") then
-        display_buttons[#display_buttons + 1] = {
-            text = _("Role"),
-            callback = function()
-                self:showRoleDialog(character, refresh)
-            end,
-        }
-    end
-    if self:isDisplayOptionVisible("notes") then
-        display_buttons[#display_buttons + 1] = {
-            text = _("Notes"),
-            callback = function()
-                self:showNotesManager(character, refresh)
-            end,
-        }
-    end
-    if #display_buttons > 0 then
-        buttons_table[#buttons_table + 1] = display_buttons
-    end
+    local closed = false
+    local function buildButtons()
+        local buttons_table = {}
+        local display_buttons = {}
+        if self:isDisplayOptionVisible("rating") then
+            display_buttons[#display_buttons + 1] = {
+                text = "★ " .. _("Rate"),
+                callback = function()
+                    self:showRatingDialog(character, refresh)
+                end,
+            }
+        end
+        if self:isDisplayOptionVisible("role") then
+            display_buttons[#display_buttons + 1] = {
+                text = _("Role"),
+                callback = function()
+                    self:showRoleDialog(character, refresh)
+                end,
+            }
+        end
+        if self:isDisplayOptionVisible("notes") then
+            display_buttons[#display_buttons + 1] = {
+                text = _("Notes"),
+                callback = function()
+                    self:showNotesManager(character, refresh)
+                end,
+            }
+        end
+        for i = 1, #display_buttons, 2 do
+            buttons_table[#buttons_table + 1] = { display_buttons[i], display_buttons[i + 1] }
+        end
 
-    local character_buttons = {
-        {
-            text = _("Aliases"),
-            callback = function()
-                self:showAliasManager(character, refresh)
-            end,
-        },
-    }
-    if self:isDisplayOptionVisible("relationships") then
-        character_buttons[#character_buttons + 1] = {
-            text = _("Relations"),
-            callback = function()
-                self:showRelationshipManager(character, refresh)
-            end,
+        local character_buttons = {
+            {
+                text = _("Aliases"),
+                callback = function()
+                    self:showAliasManager(character, refresh)
+                end,
+            },
         }
-    end
-    buttons_table[#buttons_table + 1] = character_buttons
+        if self:isDisplayOptionVisible("relationships") then
+            character_buttons[#character_buttons + 1] = {
+                text = _("Relations"),
+                callback = function()
+                    self:showRelationshipManager(character, refresh)
+                end,
+            }
+        end
+        buttons_table[#buttons_table + 1] = character_buttons
 
-    buttons_table[#buttons_table + 1] = {
-        {
-            text = _("Rename"),
-            callback = function()
-                self:showRenameDialog(character, function()
-                    -- The title bar changes with the name: rebuild.
+        buttons_table[#buttons_table + 1] = {
+            {
+                text = _("Nature"),
+                callback = function()
+                    local previous_type = getEntityType(character)
+                    local ok, err = self:cycleEntityType(character)
+                    -- Checked saves already display storage errors. Preflight
+                    -- rejections must also be visible, even with earlier dirty edits.
+                    if not ok and err and not self._load_error and getEntityType(character) == previous_type then
+                        UIManager:show(InfoMessage:new{ text = tostring(err) })
+                    end
+                end,
+            },
+            {
+                text = _("Merge"),
+                callback = function()
+                    self:showMergePicker(character)
+                end,
+            },
+        }
+
+        buttons_table[#buttons_table + 1] = {
+            {
+                text = _("Rename"),
+                callback = function()
+                    self:showRenameDialog(character, refresh)
+                end,
+            },
+            {
+                text = _("Delete"),
+                callback = function()
                     UIManager:close(viewer)
-                    self:showCharacterDetail(character)
-                end)
-            end,
-        },
-        {
-            text = _("Delete"),
-            callback = function()
-                UIManager:close(viewer)
-                self:deleteCharacter(character)
-            end,
-        },
-        {
-            text = _("Close"),
-            id = "close",
-            callback = function()
-                UIManager:close(viewer)
-            end,
-        },
-    }
+                    self:deleteCharacter(character)
+                end,
+            },
+        }
+        buttons_table[#buttons_table + 1] = {
+            {
+                text = _("Close"),
+                id = "close",
+                callback = function()
+                    UIManager:close(viewer)
+                end,
+            },
+        }
+
+        for _i, row in ipairs(buttons_table) do
+            for _j, button in ipairs(row) do
+                local callback = button.callback
+                button.callback = function()
+                    if closed then return end
+                    callback()
+                end
+            end
+        end
+        return buttons_table
+    end
 
     refresh = function()
-        if not viewer then return end
+        if closed then return end
+        character = self:currentObject(object_id)
+        if not character then UIManager:close(viewer); return end
+        viewer.title = getEntityIcon(character) .. " " .. character.name
         viewer.text = self:buildCharacterDetailText(character)
+        viewer.buttons_table = buildButtons()
         viewer:reinit()
     end
 
@@ -2075,9 +2219,81 @@ function CharacterTracker:showCharacterDetail(character)
         text = self:buildCharacterDetailText(character),
         width = math.floor(Device.screen:getWidth() * 0.9),
         height = math.floor(Device.screen:getHeight() * 0.85),
-        buttons_table = buttons_table,
+        buttons_table = buildButtons(),
     }
+    self:watchView(viewer, refresh, function() closed = true end)
     UIManager:show(viewer)
+    return viewer
+end
+
+function CharacterTracker:showMergePicker(object, on_done)
+    if not self:canEditObject(object) then return end
+    local object_id = object.id
+    local handle
+    handle = self:showMenu(function()
+        local current = self:currentObject(object_id)
+        return T(_("Merge into '%1'"), current and current.name or "")
+    end, function()
+        object = self:currentObject(object_id)
+        if not object then if handle then handle.close() end; return {} end
+        local items = {}
+        self:sortCharacters()
+        for _i, candidate in ipairs(self.characters) do
+            if object and candidate ~= object and getEntityType(candidate) == getEntityType(object) then
+                local survivor, absorbed = object, candidate
+                items[#items + 1] = {
+                    text = candidate.name,
+                    mandatory = getEntityLabel(candidate),
+                    callback = function()
+                        if not self:canEditObject(survivor) or not self:getCharacterIndex(absorbed)
+                            or getEntityType(survivor) ~= getEntityType(absorbed) then return end
+                        handle.close()
+                        UIManager:show(ConfirmBox:new{
+                            text = T(_("Merge '%1' into '%2'?\n\n'%2' keeps its name, ID and nature. '%1' will be removed; its names, notes and links will be retained."), absorbed.name, survivor.name),
+                            ok_text = _("Merge"),
+                            ok_callback = function()
+                                local previous_graph = self.characters
+                                local ok, err = self:mergeObjects(survivor, absorbed, on_done)
+                                if not ok and err and not self._load_error and self.characters == previous_graph then
+                                    UIManager:show(InfoMessage:new{ text = tostring(err) })
+                                end
+                            end,
+                        })
+                    end,
+                }
+            end
+        end
+        return items
+    end)
+    return handle
+end
+
+function CharacterTracker:showObjectCandidates(candidates)
+    if #candidates == 1 then return self:showCharacterDetail(candidates[1]) end
+    local ids = {}
+    for _, object in ipairs(candidates) do ids[object.id] = true end
+    local handle
+    handle = self:showMenu(_("Choose object"), function()
+        local items = {}
+        self:sortCharacters()
+        for _, object in ipairs(self.characters) do
+            if ids[object.id] then
+                local candidate = object
+                items[#items + 1] = {
+                    text = candidate.name,
+                    mandatory = getEntityLabel(candidate),
+                    shortcut = getEntityIcon(candidate),
+                    callback = function()
+                        if not self:getCharacterIndex(candidate) then return end
+                        handle.close()
+                        self:showCharacterDetail(candidate)
+                    end,
+                }
+            end
+        end
+        return items
+    end)
+    return handle
 end
 
 -- ============================================================
@@ -2092,16 +2308,15 @@ function CharacterTracker:showMenu(title, build_items, on_close)
     local menu_container
     local menu
     local closed = false
+    local function getTitle() return type(title) == "function" and title() or title end
 
     local function close()
         if closed then return end
-        closed = true
         UIManager:close(menu_container)
-        if on_close then on_close() end
     end
 
     menu = Menu:new{
-        title = title,
+        title = getTitle(),
         item_table = build_items(),
         is_borderless = true,
         is_popout = false,
@@ -2118,14 +2333,20 @@ function CharacterTracker:showMenu(title, build_items, on_close)
         menu,
     }
     menu.show_parent = menu_container
+    local refresh = function()
+        if closed then return end
+        local items = build_items()
+        if not closed then menu:switchItemTable(getTitle(), items, 1) end
+    end
+    self:watchView(menu_container, refresh, function()
+        closed = true
+        if on_close then on_close() end
+    end)
     UIManager:show(menu_container)
 
     return {
         menu = menu,
-        refresh = function()
-            if closed then return end
-            menu:switchItemTable(title, build_items(), 1)
-        end,
+        refresh = refresh,
         close = close,
     }
 end
@@ -2142,6 +2363,11 @@ function CharacterTracker:showCharacterList()
         return
     end
 
+    return self:showMenu(_("Objects"), function() return self:buildCharacterListItems() end)
+end
+
+function CharacterTracker:buildCharacterListItems()
+    self:sortCharacters()
     self:ensureIndexes()
     local item_table = self.character_list_cache
     if self._list_dirty or not item_table then
@@ -2200,29 +2426,7 @@ function CharacterTracker:showCharacterList()
         self._list_dirty = false
     end
 
-    local menu_container
-    local menu
-    menu = Menu:new{
-        title = _("Objects"),
-        item_table = item_table,
-        is_borderless = true,
-        is_popout = false,
-        covers_fullscreen_widget = true,
-        width = Screen:getWidth(),
-        height = Screen:getHeight(),
-        onMenuSelect = function(_self, item)
-            if item.callback then item.callback() end
-        end,
-        close_callback = function()
-            UIManager:close(menu_container)
-        end,
-    }
-    menu_container = CenterContainer:new{
-        dimen = Screen:getSize(),
-        menu,
-    }
-    menu.show_parent = menu_container
-    UIManager:show(menu_container)
+    return item_table
 end
 
 -- ============================================================
@@ -2241,9 +2445,9 @@ function CharacterTracker:onAssignHighlightToCharacter(selected)
 
     -- Check if selected text matches an existing character name or alias
     local trimmed = selected_text:match("^%s*(.-)%s*$")
-    local existing = self:getCharacterByName(trimmed)
-    if existing then
-        self:showCharacterDetail(existing)
+    local matches = self:getCharactersByName(trimmed)
+    if #matches > 0 then
+        self:showObjectCandidates(matches)
         return
     end
 
@@ -2277,7 +2481,7 @@ function CharacterTracker:showLinkSeriesDialog()
                     text = T(_("%1 (%2 objects)"), s.name, s.count),
                     callback = function()
                         handle.close()
-                        self:linkToSeries(s.name)
+                        self:linkToSeries(s.name, s.path)
                     end,
                 }
             end
@@ -2363,46 +2567,99 @@ function CharacterTracker:showNewSeriesDialog()
     dialog:onShowKeyboard()
 end
 
-function CharacterTracker:linkToSeries(series_name)
-    -- Flush any pending edit to the current (per-book) file before switching.
-    self:saveData(true)
+-- Source persistence is allowed, but a failed transition must restore active
+-- state (including dirty state). Old scheduled callbacks remain invalidated.
+local function saveSeriesSource(self)
+    local dirty, path, candidates = self._dirty, self.data_file, self._data_candidates
+    local new_database, cache = self._new_database, self._series_cache
+    local function restore()
+        self._dirty, self.data_file, self._data_candidates = dirty, path, candidates
+        self._new_database, self._series_cache = new_database, cache
+    end
+    local saved, err = self:saveData(true)
+    if not saved then restore(); return nil, err end
+    return restore
+end
 
-    local old_characters = self.characters
-    local had_characters = #old_characters > 0
+local function transitionFailed(self, restore, err)
+    if restore then restore() end
+    self:showStorageError(err)
+    return nil, err
+end
 
-    -- Switch to series storage
-    self:setSeriesName(series_name)
-    self:loadData()
-
-    local series_had_characters = #self.characters > 0
-
-    if had_characters then
-        -- Merge old book characters into series
-        local merged = self:mergeCharacters(old_characters)
-        self:saveData(true)
-
-        local msg
-        if series_had_characters then
-            msg = T(_("Linked to series '%1'.\nMerged objects: %2 new added, %3 already in series."),
-                series_name, merged, #old_characters - merged)
-        else
-            msg = T(_("Linked to series '%1'.\n%2 objects moved to shared series."),
-                series_name, #self.characters)
-        end
-        UIManager:show(InfoMessage:new{ text = msg })
-    else
-        if series_had_characters then
-            UIManager:show(InfoMessage:new{
-                text = T(_("Linked to series '%1'.\nLoaded %2 shared objects."),
-                    series_name, #self.characters),
-            })
-        else
-            UIManager:show(InfoMessage:new{
-                text = T(_("Linked to series '%1'.\nNo objects yet — they will be shared across all books in this series."),
-                    series_name),
-            })
+-- Validate the book's pre-link database, not a copy of the shared graph.
+local function stageBookData(self)
+    local candidates = self:getBookDataCandidates()
+    local paths = Model.copy(candidates)
+    if self.ui.document then paths[#paths + 1] = self.ui.document.file .. ".characters.json" end
+    local store = self.storage or Storage
+    for _, path in ipairs(paths) do
+        local objects, status = store.read(path)
+        if not objects then return nil, status end
+        if status.source ~= "missing" then
+            local normalized, err = Model.import(objects, {}, normalizeName)
+            if not normalized then return nil, err end
+            return normalized, status, path, candidates
         end
     end
+    if not candidates[1] then return nil, "no per-book database path" end
+    return {}, { source = "missing" }, candidates[1], candidates
+end
+
+local function writeBookData(self, objects, status, path, candidates)
+    local store = self.storage or Storage
+    local saved, err = store.write(path, objects)
+    if not saved and status.source == "missing" then
+        for _, candidate in ipairs(candidates) do
+            if candidate ~= path then
+                local existing, checked = store.read(candidate)
+                if not existing or checked.source ~= "missing" then
+                    return nil, "fallback database is not missing: " .. candidate
+                end
+                saved, err = store.write(candidate, objects)
+                if saved then return candidate end
+            end
+        end
+    end
+    if not saved then return nil, err end
+    return path
+end
+
+local function commitSeriesTransition(self, name, path, objects, candidates)
+    self:cancelScheduledSave()
+    self:setSeriesName(name, name and path or nil)
+    self.data_file, self.characters = path, objects
+    self._data_candidates = candidates
+    self._load_error, self._dirty, self._new_database = nil, false, false
+    self.characters_sorted, self._positions = false, nil
+    self:invalidateIndexes()
+    self:sortCharacters()
+    self:ensureIndexes()
+    self:refreshViews()
+end
+
+function CharacterTracker:linkToSeries(series_name, explicit_path)
+    if not self:canMutate() then return nil, self._load_error end
+    if type(series_name) ~= "string" or not series_name:find("%S") then
+        return transitionFailed(self, nil, "series name cannot be empty")
+    end
+    if not self.ui.doc_settings then return transitionFailed(self, nil, "series linking requires an open book") end
+    local restore, err = saveSeriesSource(self)
+    if not restore then return nil, err end
+    local path = explicit_path or self:getSeriesDir() .. "/" .. seriesFileName(series_name)
+    local target, status = self:loadCharactersFromFile(path)
+    if not target then return transitionFailed(self, restore, status) end
+    local merged, count = Model.import(target, self.characters, normalizeName)
+    if not merged then return transitionFailed(self, restore, count) end
+    local saved
+    saved, err = (self.storage or Storage).write(path, merged)
+    if not saved then return transitionFailed(self, restore, err) end
+    commitSeriesTransition(self, series_name, path, merged)
+    if status.warning then UIManager:show(InfoMessage:new{ text = status.warning }) end
+    UIManager:show(InfoMessage:new{
+        text = T(_("Linked to series '%1'.\nMerged objects: %2 new added."), series_name, count),
+    })
+    return true
 end
 
 function CharacterTracker:unlinkFromSeries()
@@ -2413,16 +2670,21 @@ function CharacterTracker:unlinkFromSeries()
         text = T(_("Unlink this book from series '%1'?\n\nThe shared objects will remain in the series. This book will go back to its own object list."), series),
         ok_text = _("Unlink"),
         ok_callback = function()
-            -- Flush pending edits to the series file before switching back.
-            self:saveData(true)
-            self:setSeriesName(nil)
-            -- Reload the per-book file instead of overwriting it with an empty
-            -- list: the characters tracked before linking are still there.
-            self:loadData()
+            if not self:canMutate() then return nil, self._load_error end
+            local restore, err = saveSeriesSource(self)
+            if not restore then return nil, err end
+            local objects, status, path, candidates = stageBookData(self)
+            if not objects then return transitionFailed(self, restore, status) end
+            local written
+            written, err = writeBookData(self, objects, status, path, candidates)
+            if not written then return transitionFailed(self, restore, err) end
+            commitSeriesTransition(self, nil, written, objects, candidates)
+            if status.warning then UIManager:show(InfoMessage:new{ text = status.warning }) end
             UIManager:show(InfoMessage:new{
                 text = T(_("Unlinked from series '%1'."), series),
                 timeout = 2,
             })
+            return true
         end,
     })
 end
@@ -2438,11 +2700,13 @@ function CharacterTracker:getAvailableSeries()
         for entry in iter, dir_obj do
             if entry ~= "." and entry ~= ".." and entry:match("%.json$") then
                 local path = dir .. "/" .. entry
-                local chars = self:loadCharactersFromFile(path)
+                local chars, status = self:loadCharactersFromFile(path)
+                if not chars then self:showStorageError(status) end
                 series[#series + 1] = {
                     name = seriesNameFromFile(entry),
                     path = path,
-                    count = #chars,
+                    count = chars and #chars or "?",
+                    load_error = not chars and status or nil,
                 }
             end
         end
@@ -2517,19 +2781,49 @@ function CharacterTracker:confirmDeleteSeries(s, on_done)
         text = T(_("Delete series '%1'?\n\nThis will permanently remove the shared object file (%2 objects). Books currently linked to this series will lose access to its objects."), s.name, s.count),
         ok_text = _("Delete"),
         ok_callback = function()
-            os.remove(s.path)
-            self._series_cache = nil
-            -- If the current book is linked to this series, unlink it
-            local current = self:getSeriesName()
-            if current == s.name then
-                self:setSeriesName(nil)
-                self:loadData()
+            local active = self:getSeriesName() and self:getDataFilePath() == s.path
+            local restore, objects, status, path, candidates, err
+            if active then
+                if not self:canMutate() then return nil, self._load_error end
+                restore, err = saveSeriesSource(self)
+                if not restore then return nil, err end
+                objects, status, path, candidates = stageBookData(self)
+                if not objects then return transitionFailed(self, restore, status) end
+                path, err = writeBookData(self, objects, status, path, candidates)
+                if not path then return transitionFailed(self, restore, err) end
+            else
+                -- An inactive primary may be corrupt with its only valid graph
+                -- in .bak. Repair it through checked storage before removing that
+                -- backup, so a failed primary removal still leaves a valid copy.
+                local recovered, checked = self:loadCharactersFromFile(s.path)
+                if not recovered then return transitionFailed(self, nil, checked) end
+                if checked.source == "backup" then
+                    local repaired
+                    repaired, err = (self.storage or Storage).write(s.path, recovered)
+                    if not repaired then return transitionFailed(self, nil, err) end
+                end
             end
+            -- Remove the backup first: a deleted primary must not be resurrected
+            -- by normal backup recovery. ENOENT is the only ignored failure.
+            local remove = self.series_fs and self.series_fs.remove or os.remove
+            local function checkedRemove(filename, optional)
+                local ok, removed, message, code = pcall(remove, filename)
+                if ok and (removed or (optional and code == 2)) then return true end
+                return nil, "cannot delete " .. filename .. ": " .. tostring(ok and message or removed)
+            end
+            local deleted
+            deleted, err = checkedRemove(s.path .. ".bak", true)
+            if not deleted then return transitionFailed(self, restore, err) end
+            deleted, err = checkedRemove(s.path, false)
+            if not deleted then return transitionFailed(self, restore, err) end
+            if active then commitSeriesTransition(self, nil, path, objects, candidates) end
+            self._series_cache = nil
             UIManager:show(InfoMessage:new{
                 text = T(_("Deleted series '%1'."), s.name),
                 timeout = 2,
             })
             if on_done then on_done() end
+            return true
         end,
     })
 end
@@ -2539,7 +2833,7 @@ function CharacterTracker:showSeriesOptions()
     local buttons = {
         {
             {
-                text = _("Change series name"),
+                text = _("Switch series"),
                 callback = function()
                     UIManager:close(self._series_dialog)
                     self._series_dialog = nil

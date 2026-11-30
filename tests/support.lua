@@ -1,0 +1,108 @@
+local support = { tests = {}, shown = {} }
+
+function support.test(name, callback)
+    support.tests[#support.tests + 1] = { name, callback }
+end
+
+function support.eq(actual, expected, message)
+    assert(actual == expected, (message or "unexpected value") .. ": expected "
+        .. tostring(expected) .. ", got " .. tostring(actual))
+end
+
+function support.model()
+    local ok, model = pcall(require, "model")
+    assert(ok, "model API must be available")
+    return model
+end
+
+function support.entity(id, name, kind)
+    return { id = id, name = name, entity_type = kind or "character", aliases = {},
+        notes = {}, relationships = {}, rating = 0, role = "" }
+end
+
+-- Only external KOReader dependencies are stubbed; plugin methods run unchanged.
+local widget = {}
+function widget:extend(value) return setmetatable(value, { __index = self }) end
+function widget:new(value) return setmetatable(value or {}, { __index = self }) end
+function widget:getInputText() return self.input end
+function widget:getFields() return self.fields_value end
+function widget:onShowKeyboard() end
+function widget:reinit() self.reinits = (self.reinits or 0) + 1 end
+function widget:switchItemTable(title, items)
+    assert(not self.closed, "cannot rebuild a closed native menu")
+    self.title, self.item_table = title, items
+end
+function widget:onClose()
+    require("ui/uimanager"):close(self)
+    if self.close_callback then self.close_callback() end
+end
+package.preload["ui/widget/container/widgetcontainer"] = function() return widget end
+for _, module in ipairs({ "ui/widget/buttondialog", "ui/widget/container/centercontainer",
+    "ui/widget/confirmbox", "ui/widget/infomessage", "ui/widget/inputdialog", "ui/widget/menu",
+    "ui/widget/multiinputdialog", "ui/widget/textviewer" }) do
+    package.preload[module] = function() return widget end
+end
+package.preload.device = function()
+    return { screen = { getWidth = function() return 600 end, getHeight = function() return 800 end,
+        getSize = function() return { w = 600, h = 800 } end } }
+end
+package.preload.datastorage = function() return { getDataDir = function() return "/unused" end } end
+package.preload.docsettings = function() return {} end
+package.preload.dispatcher = function() return { registerAction = function() end } end
+package.preload["ui/uimanager"] = function()
+    return { show = function(_, value) support.shown[#support.shown + 1] = value end,
+        close = function(_, value)
+            if not value then return end
+            local function dispatch(w)
+                for _, child in ipairs(w) do dispatch(child) end
+                if w.onCloseWidget then w:onCloseWidget() end
+                w.closed = true
+            end
+            dispatch(value)
+        end, setDirty = function() end, scheduleIn = function() end, unschedule = function() end }
+end
+package.preload["libs/libkoreader-lfs"] = function() return {} end
+package.preload.logger = function() return { warn = function() end } end
+package.preload.json = function() return {} end
+package.preload.gettext = function() return function(text) return text end end
+package.preload["ffi/util"] = function()
+    return { template = function(text, ...)
+        local args = { ... }
+        return (text:gsub("%%(%d+)", function(index) return tostring(args[tonumber(index)]) end))
+    end }
+end
+-- Fixture-only stand-in for KOReader's utf8proc adapter, NOT a Unicode implementation.
+-- Exercise composed/decomposed accented, Greek and Cyrillic names without FFI.
+package.preload["ffi/utf8proc"] = function()
+    return { lowercase = function(text)
+        return (text:gsub("E\204\129", "é"):gsub("e\204\129", "é")
+            :gsub("É", "é"):gsub("Σ", "σ"):gsub("Ж", "ж"):lower())
+    end }
+end
+
+function support.fresh(objects)
+    support.shown = {}
+    local tracker = require("main"):extend{ ui = { menu = { registerToMainMenu = function() end } } }
+    tracker:init()
+    tracker.characters = objects or {}
+    tracker:invalidateIndexes()
+    tracker:ensureIndexes()
+    return tracker
+end
+
+function support.run()
+    local passed, failed = 0, 0
+    for _, test in ipairs(support.tests) do
+        local ok, err = pcall(test[2])
+        if ok then
+            passed = passed + 1
+            print("PASS " .. test[1])
+        else
+            failed = failed + 1
+            print("FAIL " .. test[1] .. ": " .. tostring(err))
+        end
+    end
+    return passed, failed
+end
+
+return support
