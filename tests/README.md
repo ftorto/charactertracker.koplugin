@@ -26,8 +26,8 @@ luajit tests/check_modules.lua charactertracker.koplugin/*.lua
 git diff --check
 ```
 
-Expected at this revision: **149 passed, 0 failed** per full suite, and **4 modules
-compiled and loaded** per module check. A failed test or module load exits nonzero.
+Expect **0 failed** per full suite, and **4 modules compiled and loaded** per
+module check. A failed test or module load exits nonzero.
 The module checker compiles and executes all supplied files with KOReader stubs;
 the shell glob includes every current plugin Lua module, including `_meta.lua`.
 This verifies syntax/load-time dependencies, not native KOReader rendering.

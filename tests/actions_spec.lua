@@ -278,6 +278,34 @@ test("inversion coalesces an existing legacy reverse edge and removes original",
     eq(b.relationships[1].detail, "keep"); eq(#tracker.saved[1].relationships, 0)
 end)
 
+test("inversion preserves unique and conflicting metadata on a reverse edge", function()
+    local a, b = entity("a", "A"), entity("b", "B")
+    a.relationships = { { target_id = "b", type = "ally", page = 42,
+        detail = { book = 2 }, source_note = "valuable" } }
+    b.relationships = { { target = "A", target_type = "character", type = "ally",
+        detail = { book = 1 }, reverse_note = "keep" } }
+    local tracker = actionTracker({ a, b })
+    eq(tracker:invertRelationship(a, 1), true)
+    local edge = b.relationships[1]
+    eq(edge.target, "A"); eq(edge.target_id, nil); eq(edge.target_type, "character")
+    eq(edge.page, 42); eq(edge.source_note, "valuable"); eq(edge.reverse_note, "keep")
+    eq(edge.detail.book, 1); assert(codec.encode(b.notes):find('book', 1, true))
+    assert(codec.encode(b.notes):find('2', 1, true))
+    eq(tracker.saved[2].relationships[1].source_note, "valuable")
+end)
+
+test("inversion retains coalesced metadata and conflict notes after a write failure", function()
+    local a, b = entity("a", "A"), entity("b", "B")
+    a.relationships = { { target_id = "b", type = "ally", detail = "source", page = 8 } }
+    b.relationships = { { target_id = "a", type = "ally", detail = "reverse" } }
+    local tracker = actionTracker({ a, b }, true); local called = false
+    local ok, err = tracker:invertRelationship(a, 1, function() called = true end)
+    eq(ok, nil); eq(err, "injected action write failure"); eq(tracker._dirty, true)
+    eq(called, false); eq(#a.relationships, 0); eq(b.relationships[1].page, 8)
+    eq(b.relationships[1].detail, "reverse")
+    assert(codec.encode(b.notes):find("source", 1, true))
+end)
+
 test("inversion rejects stale missing ambiguous and self targets without mutation", function()
     local a, b, c = entity("a", "A"), entity("b", "B"), entity("c", "B")
     a.relationships = { { target = "B", type = "ally" }, { target_id = "missing", target = "B", type = "lost" },

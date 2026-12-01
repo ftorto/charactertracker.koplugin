@@ -112,6 +112,48 @@ test("find uses the supplied Unicode normalizer", function()
     eq(s.model().find({ a }, "éowyn", "character", lower)[1], a)
 end)
 
+test("import keeps identity indexes current without quadratic name normalization", function()
+    local source, calls = {}, 0
+    for i = 1, 500 do source[i] = entity("id-" .. i, "Name " .. i) end
+    local function normalize(name)
+        calls = calls + 1
+        return name:lower()
+    end
+    local result, added = s.model().import({}, source, normalize)
+    eq(added, 500); eq(#result, 500); eq(result[500].name, "Name 500")
+    assert(calls < 10000, "name normalization calls grew quadratically: " .. calls)
+end)
+
+test("import tracks added aliases and rejects collisions without mutating inputs", function()
+    local model = s.model(); local codec = require("json_fixture")
+    local dest = { entity("a", "A") }
+    local first, second = entity("x", "A"), entity("y", "New Alias")
+    first.aliases = { "New Alias", "new alias" }
+    local source = { first, second }; local before_d, before_s = codec.encode(dest), codec.encode(source)
+    local result, err = model.import(dest, source)
+    eq(result, nil); assert(err:find("Ambiguous", 1, true))
+    eq(codec.encode(dest), before_d); eq(codec.encode(source), before_s)
+end)
+
+test("import preserves typed and ambiguous legacy links and nested metadata", function()
+    local model = s.model(); local codec = require("json_fixture")
+    local a, b, c = entity("a", "Shared"), entity("b", "Shared", "location"), entity("c", "Source")
+    c.relationships = { { target = "Shared", type = "ambiguous", info = { page = 3 } },
+        { target = "Shared", target_type = "location", type = "visit" } }
+    local imported = entity("a", "New")
+    imported.relationships = { { target = "Missing", type = "unknown", info = { page = 3 } },
+        { target = "Missing", type = "unknown", info = { page = 3 } } }
+    local dest, source = { a, b, c }, { imported }
+    local before_d, before_s = codec.encode(dest), codec.encode(source)
+    local result, added = model.import(dest, source)
+    eq(added, 1); eq(result[4].id, "ct-import-1")
+    eq(result[3].relationships[1].target, "Shared"); eq(result[3].relationships[1].info.page, 3)
+    eq(result[3].relationships[2].target_id, "b")
+    eq(#result[4].relationships, 1); eq(result[4].relationships[1].target, "Missing")
+    eq(result[4].relationships[1].info.page, 3)
+    eq(codec.encode(dest), before_d); eq(codec.encode(source), before_s)
+end)
+
 test("main typed lookup distinguishes same-name types and untyped lookup stays ambiguous", function()
     local a, b = entity("a", "Rome", "location"), entity("b", "Rome", "faction")
     local tracker = s.fresh({ a, b })

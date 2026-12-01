@@ -261,6 +261,47 @@ test("storage accepts an injected validator and propagates its failure", functio
     eq(result, nil); assert(err:find("invalid model", 1, true))
 end)
 
+test("storage releases validation snapshots before reading the existing primary", function()
+    local model = s.model()
+    local snapshots = setmetatable({}, { __mode = "v" })
+    local count = 0
+    local function validate(objects)
+        local normalized, changed = model.normalize(objects)
+        count = count + 1; snapshots[count] = normalized
+        return normalized, changed
+    end
+    local fs = disk({ ["/db/characters.json"] = "[]" })
+    local open = fs.open
+    fs.open = function(path, mode)
+        if path == "/db/characters.json" and mode == "rb" then
+            collectgarbage("collect")
+            eq(snapshots[1], nil, "initial normalized graph retained")
+            eq(snapshots[2], nil, "encoded validation graph retained")
+        end
+        return open(path, mode)
+    end
+    local store = storage{ json = codec(), fs = fs, validate = validate }
+    assert(store.write("/db/characters.json", { entity("a", "A") }))
+end)
+
+test("loading a validated storage snapshot does not normalize the graph twice", function()
+    local model = s.model(); local original = model.normalize; local calls = 0
+    model.normalize = function(objects) calls = calls + 1; return original(objects) end
+    local ok, err = pcall(function()
+        local t = s.fresh(); t.storage = fake({ ["/db/characters.json"] = '[{"name":"A"}]' })
+        t.data_file = "/db/characters.json"
+        assert(t:loadData()); eq(t.characters[1].name, "A"); eq(calls, 1)
+    end)
+    model.normalize = original; assert(ok, err)
+end)
+
+test("loading a custom-validator snapshot still validates before migration", function()
+    local fs = disk({ ["/db/characters.json"] = '[{"name":"A"}]' })
+    local store = storage{ json = codec(), fs = fs, validate = function(objects) return objects, false end }
+    local t = s.fresh(); t.storage = store; t.data_file = "/db/characters.json"
+    assert(t:loadData()); assert(t.characters[1].id); eq(t.characters[1].entity_type, "character")
+end)
+
 test("main corrupt load blocks core mutators and forced saves, and helper returns explicit error", function()
     local tracker = s.fresh()
     tracker.storage = fake({ ["/db/characters.json"] = "[" })

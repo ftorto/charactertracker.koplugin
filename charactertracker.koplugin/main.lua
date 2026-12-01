@@ -705,7 +705,7 @@ function CharacterTracker:loadData()
         self._load_error = tostring(status)
     else
         self.characters = objects
-        local changed, migration_err = self:migrateData()
+        local changed, migration_err = self:migrateData(Storage.isNormalized(status, objects))
         if changed == nil then
             self.characters = {}
             self._load_error = tostring(migration_err)
@@ -732,12 +732,16 @@ end
 
 --- Validate and migrate a detached snapshot. Returns changed, or nil, error.
 --- Unresolved/ambiguous links and user metadata are preserved, never guessed.
-function CharacterTracker:migrateData()
-    local normalized, changed = Model.normalize(self.characters)
-    if not normalized then return nil, changed end
-    if changed then
-        self.characters = normalized
-        self._positions = nil
+function CharacterTracker:migrateData(already_normalized)
+    local changed = false
+    if not already_normalized then
+        local normalized
+        normalized, changed = Model.normalize(self.characters)
+        if not normalized then return nil, changed end
+        if changed then
+            self.characters = normalized
+            self._positions = nil
+        end
     end
 
     -- The name index is needed to resolve legacy relationships by name.
@@ -981,6 +985,15 @@ function CharacterTracker:addEntity(name, note, entity_type, callback)
         table.insert(character.notes, note)
     end
 
+    local proposed = {}
+    for i, existing in ipairs(self.characters) do proposed[i] = existing end
+    proposed[#proposed + 1] = character
+    local ok, err = self:preflightIdentityChange(proposed)
+    if not ok then
+        UIManager:show(InfoMessage:new{ text = tostring(err) })
+        return nil, err
+    end
+
     self.characters[#self.characters + 1] = character
     self.characters_sorted = false
     self._positions = nil
@@ -1068,7 +1081,7 @@ function CharacterTracker:showNotesManager(character, on_close)
                 text = note_text,
                 callback = function()
                     if not selected() then return end
-                    self:showNoteActionsDialog(character, i, handle.refresh)
+                    self:showNoteActionsDialog(character, i)
                 end,
             }
         end
@@ -1076,7 +1089,7 @@ function CharacterTracker:showNotesManager(character, on_close)
         items[#items + 1] = {
             text = _("+ Add note"),
             callback = function()
-                self:showAddNoteDialog(character, handle.refresh)
+                self:showAddNoteDialog(character)
             end,
         }
         return items
@@ -1202,7 +1215,11 @@ function CharacterTracker:showEditNoteDialog(character, note_index, on_done)
                         if text == "" then return end
 
                         if not self:canEditObject(character) or not selected() then return end
-                        character.notes[note_index] = text
+                        if type(character.notes[note_index]) == "table" then
+                            character.notes[note_index].text = text
+                        else
+                            character.notes[note_index] = text
+                        end
                         self:markDirty()
                         UIManager:show(InfoMessage:new{
                             text = _("Note updated."),
@@ -1258,7 +1275,7 @@ function CharacterTracker:showAliasManager(character, on_close)
                 text = alias,
                 callback = function()
                     if not selected() then return end
-                    self:showAliasActionsDialog(character, i, handle.refresh)
+                    self:showAliasActionsDialog(character, i)
                 end,
             }
         end
@@ -1266,7 +1283,7 @@ function CharacterTracker:showAliasManager(character, on_close)
         items[#items + 1] = {
             text = _("+ Add alias"),
             callback = function()
-                self:showAddAliasDialog(character, handle.refresh)
+                self:showAddAliasDialog(character)
             end,
         }
         return items
@@ -1532,7 +1549,7 @@ function CharacterTracker:showRelationshipManager(character, on_close)
                     mandatory = target and getEntityLabel(target),
                     callback = function()
                         local index = self:relationshipIndex(source, edge)
-                        if index then self:showRelationshipActionsDialog(source, index, handle.refresh) end
+                        if index then self:showRelationshipActionsDialog(source, index) end
                     end,
                 },
             }
@@ -1552,7 +1569,7 @@ function CharacterTracker:showRelationshipManager(character, on_close)
                     mandatory = source and getEntityLabel(source),
                     callback = function()
                         local index = source and self:relationshipIndex(source, edge)
-                        if index then self:showRelationshipActionsDialog(source, index, handle.refresh) end
+                        if index then self:showRelationshipActionsDialog(source, index) end
                     end,
                 },
             }
@@ -1570,7 +1587,7 @@ function CharacterTracker:showRelationshipManager(character, on_close)
         items[#items + 1] = {
             text = _("+ Add relationship"),
             callback = function()
-                self:showAddRelationshipPicker(character, handle.refresh)
+                self:showAddRelationshipPicker(character)
             end,
         }
         return items
@@ -1879,6 +1896,8 @@ function CharacterTracker:invertRelationship(character, rel_index, on_done)
         reverse = Model.copy(rel)
         reverse.target_id, reverse.target, reverse.target_type = character.id, nil, nil
         target.relationships[#target.relationships + 1] = reverse
+    else
+        Model.mergeRelationshipMetadata(target, reverse, rel)
     end
     table.remove(character.relationships, rel_index)
     self.character_list_cache = nil
@@ -2212,7 +2231,7 @@ function CharacterTracker:showCharacterDetail(character)
             display_buttons[#display_buttons + 1] = {
                 text = "★ " .. _("Rate"),
                 callback = function()
-                    self:showRatingDialog(character, refresh)
+                    self:showRatingDialog(character)
                 end,
             }
         end
@@ -2220,7 +2239,7 @@ function CharacterTracker:showCharacterDetail(character)
             display_buttons[#display_buttons + 1] = {
                 text = _("Role"),
                 callback = function()
-                    self:showRoleDialog(character, refresh)
+                    self:showRoleDialog(character)
                 end,
             }
         end
@@ -2228,7 +2247,7 @@ function CharacterTracker:showCharacterDetail(character)
             display_buttons[#display_buttons + 1] = {
                 text = _("Notes"),
                 callback = function()
-                    self:showNotesManager(character, refresh)
+                    self:showNotesManager(character)
                 end,
             }
         end
@@ -2240,7 +2259,7 @@ function CharacterTracker:showCharacterDetail(character)
             {
                 text = _("Aliases"),
                 callback = function()
-                    self:showAliasManager(character, refresh)
+                    self:showAliasManager(character)
                 end,
             },
         }
@@ -2248,7 +2267,7 @@ function CharacterTracker:showCharacterDetail(character)
             character_buttons[#character_buttons + 1] = {
                 text = _("Relations"),
                 callback = function()
-                    self:showRelationshipManager(character, refresh)
+                    self:showRelationshipManager(character)
                 end,
             }
         end
@@ -2279,7 +2298,7 @@ function CharacterTracker:showCharacterDetail(character)
             {
                 text = _("Rename"),
                 callback = function()
-                    self:showRenameDialog(character, refresh)
+                    self:showRenameDialog(character)
                 end,
             },
             {

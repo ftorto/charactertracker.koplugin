@@ -32,6 +32,47 @@ local function count(t)
     return n
 end
 
+test("UI adding an object rejects capture without partially pinning legacy links", function()
+    local a, b = entity("a", "Alice"), entity("b", "Source")
+    b.relationships = { { target = "Alice", type = "known" },
+        { target = "Bob", target_type = "character", type = "missing" } }
+    local t = tracker({ a, b }); local called = false
+    t:addEntity("Bob", nil, "character", function() called = true end)
+    eq(#t.characters, 2); eq(b.relationships[1].target, "Alice")
+    eq(b.relationships[1].target_id, nil); eq(b.relationships[2].target, "Bob")
+    eq(t._dirty, false); eq(called, false)
+    assert(last().text:find("Bob", 1, true))
+end)
+
+test("UI editing legacy and string notes preserves their representation and metadata", function()
+    local a = entity("a", "Alice"); a.notes = { { text = "old", page = 42 }, "old string" }
+    local t = tracker({ a })
+    input(t, "showEditNoteDialog", a, "new", "Save", 1)()
+    eq(type(a.notes[1]), "table"); eq(a.notes[1].text, "new"); eq(a.notes[1].page, 42)
+    input(t, "showEditNoteDialog", a, "new string", "Save", 2)()
+    eq(a.notes[2], "new string")
+end)
+
+test("UI adding a namesake pins a previously unique untyped relationship", function()
+    local location, source = entity("l", "Bob", "location"), entity("s", "Source")
+    local edge = { target = "Bob", type = "visits" }; source.relationships = { edge }
+    local t = tracker({ location, source }); local added
+    t:addEntity("Bob", nil, "character", function(object) added = object end)
+    assert(added); eq(#t.characters, 3); eq(edge.target_id, "l"); eq(edge.target, nil)
+    t:ensureIndexes(); eq(t:resolveRelationshipTarget(edge), location)
+end)
+
+test("UI adding a namesake rejects changing an ambiguous legacy candidate set", function()
+    local a, b = entity("a", "Bob"), entity("b", "Bob", "location")
+    local source = entity("s", "Source")
+    source.relationships = { { target = "Bob", type = "ambiguous" } }
+    local t = tracker({ a, b, source }); local called = false
+    t:addEntity("Bob", nil, "faction", function() called = true end)
+    eq(#t.characters, 3); eq(source.relationships[1].target, "Bob")
+    eq(source.relationships[1].target_id, nil); eq(t._dirty, false); eq(called, false)
+    assert(last().text:find("Bob", 1, true))
+end)
+
 -- Missing registry notifications leave already-open real lists/sheets stale.
 test("UI object list has three text tabs with sorted type-only rows", function()
     local a, z = entity("a", "Alpha"), entity("z", "Zulu")
@@ -276,6 +317,29 @@ test("UI rating rename and deletion refresh every open list and sheet", function
     t:deleteCharacter(a); last().ok_callback()
     eq(#list.item_table, 1); eq(sheet.closed, true)
     local shown = #s.shown; old_row.callback(); eq(#s.shown, shown)
+end)
+
+test("UI rating refreshes each open sheet only once even when saving fails", function()
+    local a, b = entity("a", "Alpha"), entity("b", "Beta")
+    local t = tracker({ a, b }, true)
+    local first, second = t:showCharacterDetail(a), t:showCharacterDetail(b)
+    button(first, "★ Rate")(); button(last(), "★★★")()
+    eq(first.reinits, 1); eq(second.reinits, 1)
+    assert(first.text:find("★★★", 1, true)); eq(t:saveData(), nil); eq(t._dirty, true)
+    eq(first.reinits, 1); eq(second.reinits, 1)
+end)
+
+test("UI note manager refreshes once and preserves explicit completion callbacks", function()
+    local a = entity("a", "Alpha"); local t = tracker({ a })
+    local sheet = t:showCharacterDetail(a)
+    button(sheet, "Notes")(); local manager = menu()
+    local original, calls = manager.switchItemTable, 0
+    manager.switchItemTable = function(self, ...) calls = calls + 1; return original(self, ...) end
+    manager.item_table[1].callback(); local d = last(); d.input = "new note"; button(d, "Save")()
+    eq(calls, 1); eq(sheet.reinits, 1); eq(a.notes[1], "new note")
+    local called = 0
+    t:showRatingDialog(a, function() called = called + 1 end); button(last(), "★★★★★")()
+    eq(called, 1)
 end)
 
 test("UI Nature cycles in one tap and refreshes despite failed save", function()

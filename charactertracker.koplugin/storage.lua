@@ -2,6 +2,11 @@
 -- No primary or backup is ever opened for writing or removed as a fallback.
 local Storage = {}
 local sequence = 0
+local validated_snapshots = setmetatable({}, { __mode = "k" })
+
+function Storage.isNormalized(status, objects)
+    return validated_snapshots[status] == objects and objects ~= nil
+end
 
 local function call(fn, ...)
     local ok, value, err, code = pcall(fn, ...)
@@ -13,6 +18,7 @@ function Storage.new(options)
     options = options or {}
     local json = options.json or require("json")
     local validate = options.validate or require("model").normalize
+    local standard_validation = options.validate == nil
     local adapter = options.fs or {}
     local fs = {
         open = adapter.open or io.open,
@@ -53,14 +59,21 @@ function Storage.new(options)
     function store.read(path)
         if type(path) ~= "string" or path == "" then return nil, "no database path" end
         local objects, status = readFile(path)
-        if objects and status.source ~= "missing" then return objects, status end
+        if objects and status.source ~= "missing" then
+            if standard_validation then validated_snapshots[status] = objects end
+            return objects, status
+        end
         local backup, backup_status = readFile(path .. ".bak")
         if backup and backup_status.source ~= "missing" then
-            return backup, { source = "backup", changed = backup_status.changed,
+            local recovered = { source = "backup", changed = backup_status.changed,
                 warning = "Recovered " .. path .. " from validated backup: " .. (objects and "primary missing" or status) }
+            if standard_validation then validated_snapshots[recovered] = backup end
+            return backup, recovered
         end
         if objects and backup and status.source == "missing" and backup_status.source == "missing" then
-            return {}, { source = "missing", changed = false }
+            local empty, missing = {}, { source = "missing", changed = false }
+            if standard_validation then validated_snapshots[missing] = empty end
+            return empty, missing
         end
         return nil, (objects and "primary missing: " .. path or status)
             .. "; backup unavailable: " .. tostring(backup and backup_status.source or backup_status)
@@ -105,8 +118,10 @@ function Storage.new(options)
         if next(normalized) == nil and type(content) == "string" and content:match("^%s*{%s*}%s*$") then
             content = "[]"
         end
+        normalized = nil
         local encoded, decode_err = decode(content)
         if not encoded then return nil, "invalid encoded database: " .. tostring(decode_err) end
+        encoded = nil
 
         local primary, status = readFile(path)
         if not primary or status.source == "missing" then
@@ -116,13 +131,15 @@ function Storage.new(options)
             end
             -- A recovered primary must never overwrite its last-good backup.
         end
+        local have_primary = primary and status.source ~= "missing"
+        primary = nil
         local dir = path:match("^(.*)/[^/]+$") or "."
         if dir == "" then dir = "/" end
         local made, mkdir_err = call(fs.makePath, dir)
         if not made then return nil, "cannot create directory " .. dir .. ": " .. tostring(mkdir_err) end
         local tmp, tmp_err = temporary(path, content)
         if not tmp then return nil, tmp_err end
-        if primary and status.source ~= "missing" then
+        if have_primary then
             local backup_tmp, backup_err = temporary(path .. ".bak", status.content)
             if not backup_tmp then call(fs.remove, tmp); return nil, backup_err end
             local backed, replace_err = replace(backup_tmp, path .. ".bak")

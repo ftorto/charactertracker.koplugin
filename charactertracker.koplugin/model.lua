@@ -153,12 +153,32 @@ local function describe(value)
     return "{" .. table.concat(parts, ",") .. "}"
 end
 
-local function appendDistinct(collection, value)
+local function distinctKeys(collection)
+    local keys = {}
+    for _, existing in ipairs(collection) do keys[describe(existing)] = true end
+    return keys
+end
+
+local function appendDistinct(collection, value, keys)
     local key = describe(value)
-    for _, existing in ipairs(collection) do
-        if describe(existing) == key then return end
-    end
+    keys = keys or distinctKeys(collection)
+    if keys[key] then return end
     collection[#collection + 1] = model.copy(value)
+    keys[key] = true
+end
+
+-- Preserve both sides when two already-equivalent relationships are coalesced.
+function model.mergeRelationshipMetadata(owner, destination, source)
+    for key, value in pairs(source) do
+        if key ~= "target" and key ~= "target_id" and key ~= "target_type" and key ~= "type" then
+            if destination[key] == nil then
+                destination[key] = model.copy(value)
+            elseif describe(destination[key]) ~= describe(value) then
+                owner.notes = owner.notes or {}
+                appendDistinct(owner.notes, "Merged relationship " .. tostring(key) .. ": " .. describe(value))
+            end
+        end
+    end
 end
 
 local core_fields = { id = true, name = true, entity_type = true, aliases = true,
@@ -176,22 +196,54 @@ local function mergeMetadata(destination, source, normalize)
     end
     alias(source.name)
     for _, name in ipairs(source.aliases) do alias(name) end
-    for _, note in ipairs(source.notes) do appendDistinct(destination.notes, note) end
+    local note_keys = distinctKeys(destination.notes)
+    for _, note in ipairs(source.notes) do appendDistinct(destination.notes, note, note_keys) end
     destination.rating = math.max(destination.rating, source.rating)
     if destination.role == "" then
         destination.role = model.copy(source.role)
     elseif source.role ~= "" and describe(destination.role) ~= describe(source.role) then
-        appendDistinct(destination.notes, "Imported role: " .. describe(source.role))
+        appendDistinct(destination.notes, "Imported role: " .. describe(source.role), note_keys)
     end
     for key, value in pairs(source) do
         if not core_fields[key] then
             if destination[key] == nil then
                 destination[key] = model.copy(value)
             elseif describe(destination[key]) ~= describe(value) then
-                appendDistinct(destination.notes, "Imported " .. tostring(key) .. ": " .. describe(value))
+                appendDistinct(destination.notes, "Imported " .. tostring(key) .. ": " .. describe(value), note_keys)
             end
         end
     end
+end
+
+-- Retain every candidate, including cross-type and alias collisions.
+local function nameIndex(objects, normalize)
+    local all, typed = {}, {}
+    local function add(object)
+        local names = { object.name }
+        for _, alias in ipairs(object.aliases or {}) do names[#names + 1] = alias end
+        for _, name in ipairs(names) do
+            local key = normalize(name)
+            if key ~= "" then
+                local kind = object.entity_type or "character"
+                all[key] = all[key] or {}
+                typed[kind] = typed[kind] or {}
+                typed[kind][key] = typed[kind][key] or {}
+                all[key][object] = true
+                typed[kind][key][object] = true
+            end
+        end
+    end
+    local function find(name, kind)
+        if type(name) ~= "string" then return {} end
+        local key = normalize(name)
+        if key == "" then return {} end
+        local bucket = kind and (typed[kind] or {})[key] or (not kind and all[key])
+        local matches = {}
+        for object in pairs(bucket or {}) do matches[#matches + 1] = object end
+        return matches
+    end
+    for _, object in ipairs(objects) do add(object) end
+    return add, find
 end
 
 --- Import into a detached graph, or reject ambiguous identities without mutation.
@@ -236,31 +288,35 @@ function model.import(destination, source, normalize_name)
     local function canonicalize(graph)
         local ids = {}
         for _, object in ipairs(graph) do ids[object.id] = true end
+        local _, find = nameIndex(graph, normalize)
         for _, object in ipairs(graph) do
-            local edges = {}
+            local edges, edge_keys = {}, {}
             for _, edge in ipairs(object.relationships) do
                 if edge.target_id then
                     if ids[edge.target_id] then edge.target = nil end
                 elseif edge.target then
-                    local matches = model.find(graph, edge.target, edge.target_type, normalize)
+                    local matches = find(edge.target, edge.target_type)
                     if #matches == 1 then
                         edge.target_id, edge.target = matches[1].id, nil
                     else
                         unresolved_names[#unresolved_names + 1] = edge
                     end
                 end
-                appendDistinct(edges, edge)
+                appendDistinct(edges, edge, edge_keys)
             end
             object.relationships = edges
         end
     end
     canonicalize(result)
     canonicalize(incoming)
+    local indexObject, find = nameIndex(result, normalize)
+    local occupied = {}
+    for _, object in ipairs(result) do occupied[object.id] = true end
     local added, sequence = 0, 0
     for index, object in ipairs(incoming) do
         local matches, seen = {}, {}
         local function match(name)
-            for _, candidate in ipairs(model.find(result, name, object.entity_type, normalize)) do
+            for _, candidate in ipairs(find(name, object.entity_type)) do
                 if not seen[candidate] then
                     matches[#matches + 1], seen[candidate] = candidate, true
                 end
@@ -277,35 +333,35 @@ function model.import(destination, source, normalize_name)
         else
             target = model.copy(object)
             -- IDs reserved by incoming objects must not be used for generated IDs.
-            for _, existing in ipairs(result) do
-                if existing.id == target.id then
-                    repeat sequence = sequence + 1 until not reserved["ct-import-" .. sequence]
-                    target.id = "ct-import-" .. sequence
-                    reserved[target.id] = true
-                    break
-                end
+            if occupied[target.id] then
+                repeat sequence = sequence + 1 until not reserved["ct-import-" .. sequence]
+                target.id = "ct-import-" .. sequence
+                reserved[target.id] = true
             end
+            occupied[target.id] = true
             target.relationships = {}
             result[#result + 1] = target
             added = added + 1
         end
+        indexObject(target)
         claimed[target] = true
         targets[index], id_map[object.id] = target, target.id
     end
 
     for _, edge in ipairs(unresolved_names) do
-        if #model.find(result, edge.target, edge.target_type, normalize) == 1 then
+        if #find(edge.target, edge.target_type) == 1 then
             return nil, "Import would capture unresolved name: " .. edge.target
         end
     end
     for index, object in ipairs(incoming) do
         local target = targets[index]
+        local edge_keys = distinctKeys(target.relationships)
         for _, relationship in ipairs(object.relationships) do
             local edge = model.copy(relationship)
             local was_self = edge.target_id == object.id
             if edge.target_id and id_map[edge.target_id] then edge.target_id = id_map[edge.target_id] end
             -- Only remove self-links created by remapping; preserve prior user data.
-            if was_self or edge.target_id ~= target.id then appendDistinct(target.relationships, edge) end
+            if was_self or edge.target_id ~= target.id then appendDistinct(target.relationships, edge, edge_keys) end
         end
     end
     return result, added
