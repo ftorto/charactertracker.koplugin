@@ -1516,19 +1516,25 @@ function CharacterTracker:showRelationshipManager(character, on_close)
         character = self:currentObject(object_id)
         if not character then if handle then handle.close() end; return {} end
         local items = {}
+        local relationship_order = { faction = 1, character = 2, location = 3 }
+        local relationship_items = {}
         for _i, rel in ipairs(character.relationships) do
             local label = getRelationshipLabel(rel.type)
             local target_name = self:getRelationshipTargetName(rel)
             local display = "→ " .. target_name .. " (" .. label .. ")"
             local target = self:resolveRelationshipTarget(rel)
             local source, edge = character, rel
-            items[#items + 1] = {
-                text = display,
-                mandatory = target and getEntityLabel(target),
-                callback = function()
-                    local index = self:relationshipIndex(source, edge)
-                    if index then self:showRelationshipActionsDialog(source, index, handle.refresh) end
-                end,
+            relationship_items[#relationship_items + 1] = {
+                order = target and relationship_order[getEntityType(target)] or 4,
+                name = normalizeName(target_name),
+                item = {
+                    text = display,
+                    mandatory = target and getEntityLabel(target),
+                    callback = function()
+                        local index = self:relationshipIndex(source, edge)
+                        if index then self:showRelationshipActionsDialog(source, index, handle.refresh) end
+                    end,
+                },
             }
         end
 
@@ -1538,14 +1544,27 @@ function CharacterTracker:showRelationshipManager(character, on_close)
             local display = "← " .. source_name .. " (" .. label .. ")"
             local source = self.character_by_id[rel.source_id]
             local edge = source and source.relationships[rel.relationship_index]
-            items[#items + 1] = {
-                text = display,
-                mandatory = source and getEntityLabel(source),
-                callback = function()
-                    local index = source and self:relationshipIndex(source, edge)
-                    if index then self:showRelationshipActionsDialog(source, index, handle.refresh) end
-                end,
+            relationship_items[#relationship_items + 1] = {
+                order = source and relationship_order[getEntityType(source)] or 4,
+                name = normalizeName(source_name),
+                item = {
+                    text = display,
+                    mandatory = source and getEntityLabel(source),
+                    callback = function()
+                        local index = source and self:relationshipIndex(source, edge)
+                        if index then self:showRelationshipActionsDialog(source, index, handle.refresh) end
+                    end,
+                },
             }
+        end
+
+        table.sort(relationship_items, function(a, b)
+            if a.order ~= b.order then return a.order < b.order end
+            if a.name ~= b.name then return a.name < b.name end
+            return a.item.text < b.item.text
+        end)
+        for _i, row in ipairs(relationship_items) do
+            items[#items + 1] = row.item
         end
 
         items[#items + 1] = {
@@ -1599,6 +1618,36 @@ function CharacterTracker:showRelationshipActionsDialog(character, rel_index, on
     end
     buttons[#buttons + 1] = {
         {
+            text = _("Change type"),
+            callback = function()
+                UIManager:close(dialog)
+                if not self:canEditObject(character) or not self:relationshipIndex(character, rel) then return end
+                self:showRelationshipTypePicker(character, target or { name = target_name }, nil, function(rel_type)
+                    if not self:canEditObject(character) or not self:relationshipIndex(character, rel) then return end
+                    if rel.type == rel_type then return end
+                    self:ensureIndexes()
+                    local resolved = self:resolveRelationshipTarget(rel)
+                    for _i, other in ipairs(character.relationships) do
+                        if other ~= rel and other.type == rel_type then
+                            local same_id = rel.target_id and other.target_id == rel.target_id
+                            local same_resolved = resolved and self:resolveRelationshipTarget(other) == resolved
+                            local same_legacy = rel.target and not rel.target_id and not other.target_id
+                                and rel.target == other.target and rel.target_type == other.target_type
+                            if same_id or same_resolved or same_legacy then
+                                UIManager:show(InfoMessage:new{ text = _("Relationship already exists.") })
+                                return
+                            end
+                        end
+                    end
+                    rel.type = rel_type
+                    self:markDirty("rels")
+                    if on_done then on_done() end
+                end)
+            end,
+        },
+    }
+    buttons[#buttons + 1] = {
+        {
             text = _("Delete"),
             callback = function()
                 UIManager:close(dialog)
@@ -1628,7 +1677,7 @@ function CharacterTracker:showAddRelationshipPicker(character, on_done)
     if not self:canEditObject(character) then return end
     local object_id = character.id
     local handle
-    handle = self:showMenu(function()
+    handle = self:showTypedObjectMenu(function()
         local current = self:currentObject(object_id)
         return T(_("Add link from '%1' to…"), current and current.name or "")
     end, function()
@@ -1649,6 +1698,7 @@ function CharacterTracker:showAddRelationshipPicker(character, on_done)
             items[#items + 1] = {
                 text = target.name,
                 mandatory = getEntityLabel(target),
+                character = target,
                 callback = function()
                     if not self:canEditObject(source) or not self:getCharacterIndex(target) then return end
                     handle.close()
@@ -1662,16 +1712,23 @@ function CharacterTracker:showAddRelationshipPicker(character, on_done)
             }
         end
         return items
-    end, nil, true)
+    end, true, true)
     return handle
 end
 
 --- Step 2: pick the relationship type
-function CharacterTracker:showRelationshipTypePicker(character, target, on_done)
+function CharacterTracker:showRelationshipTypePicker(character, target, on_done, on_select)
     local buttons = {}
     local row = {}
 
-    for _i, rt in ipairs(RELATIONSHIP_TYPES) do
+    local types = {}
+    for _, rt in ipairs(RELATIONSHIP_TYPES) do types[#types + 1] = rt end
+    if on_select then
+        for _, key in ipairs({ "from_location", "belongs_to_faction", "inside_location", "inside_faction" }) do
+            types[#types + 1] = { key = key, label = RELATIONSHIP_LABELS[key] }
+        end
+    end
+    for _i, rt in ipairs(types) do
         if rt.key == "custom" then
             -- Custom goes as its own row at the end
         else
@@ -1681,7 +1738,8 @@ function CharacterTracker:showRelationshipTypePicker(character, target, on_done)
                 callback = function()
                     UIManager:close(self._rel_type_picker)
                     self._rel_type_picker = nil
-                    self:addRelationship(character, target, relationship_key, on_done)
+                    if on_select then on_select(relationship_key)
+                    else self:addRelationship(character, target, relationship_key, on_done) end
                 end,
             })
             if #row >= 3 then
@@ -1701,7 +1759,7 @@ function CharacterTracker:showRelationshipTypePicker(character, target, on_done)
             callback = function()
                 UIManager:close(self._rel_type_picker)
                 self._rel_type_picker = nil
-                self:showCustomRelationshipDialog(character, target, on_done)
+                self:showCustomRelationshipDialog(character, target, on_done, on_select)
             end,
         },
     })
@@ -1725,7 +1783,7 @@ function CharacterTracker:showRelationshipTypePicker(character, target, on_done)
     UIManager:show(self._rel_type_picker)
 end
 
-function CharacterTracker:showCustomRelationshipDialog(character, target, on_done)
+function CharacterTracker:showCustomRelationshipDialog(character, target, on_done, on_select)
     local dialog
     dialog = InputDialog:new{
         title = T(_("Custom relationship: '%1' → '%2'"), character.name, target.name),
@@ -1740,13 +1798,14 @@ function CharacterTracker:showCustomRelationshipDialog(character, target, on_don
                     end,
                 },
                 {
-                    text = _("Add"),
+                    text = on_select and _("Save") or _("Add"),
                     is_enter_default = true,
                     callback = function()
                         local rel_type = dialog:getInputText():match("^%s*(.-)%s*$")
                         UIManager:close(dialog)
                         if rel_type == "" then return end
-                        self:addRelationship(character, target, rel_type, on_done)
+                        if on_select then on_select(rel_type)
+                        else self:addRelationship(character, target, rel_type, on_done) end
                     end,
                 },
             },
@@ -2091,17 +2150,35 @@ function CharacterTracker:buildCharacterDetailText(character)
         if #outgoing > 0 or #incoming > 0 then
             parts[#parts + 1] = sep .. "\n"
             parts[#parts + 1] = "  " .. _("Relationships") .. "\n"
+            local relationship_order = { faction = 1, character = 2, location = 3 }
+            local relationship_rows = {}
             for _i, rel in ipairs(outgoing) do
                 local target = self:resolveRelationshipTarget(rel)
                 local target_nature = target and ("[" .. getEntityLabel(target) .. "] ") or ""
-                parts[#parts + 1] = "  → " .. target_nature .. self:getRelationshipTargetName(rel)
-                    .. " (" .. getRelationshipLabel(rel.type) .. ")\n"
+                local name = self:getRelationshipTargetName(rel)
+                relationship_rows[#relationship_rows + 1] = {
+                    order = target and relationship_order[getEntityType(target)] or 4,
+                    name = normalizeName(name),
+                    text = "  → " .. target_nature .. name .. " (" .. getRelationshipLabel(rel.type) .. ")\n",
+                }
             end
             for _i, rel in ipairs(incoming) do
                 local source = self.character_by_id[rel.source_id]
                 local source_nature = source and ("[" .. getEntityLabel(source) .. "] ") or ""
-                parts[#parts + 1] = "  ← " .. source_nature .. self:getRelationshipSourceName(rel)
-                    .. " (" .. getRelationshipLabel(rel.type) .. ")\n"
+                local name = self:getRelationshipSourceName(rel)
+                relationship_rows[#relationship_rows + 1] = {
+                    order = source and relationship_order[getEntityType(source)] or 4,
+                    name = normalizeName(name),
+                    text = "  ← " .. source_nature .. name .. " (" .. getRelationshipLabel(rel.type) .. ")\n",
+                }
+            end
+            table.sort(relationship_rows, function(a, b)
+                if a.order ~= b.order then return a.order < b.order end
+                if a.name ~= b.name then return a.name < b.name end
+                return a.text < b.text
+            end)
+            for _i, row in ipairs(relationship_rows) do
+                parts[#parts + 1] = row.text
             end
         end
     end
@@ -2111,7 +2188,7 @@ function CharacterTracker:buildCharacterDetailText(character)
             parts[#parts + 1] = sep .. "\n"
             parts[#parts + 1] = "  " .. _("Notes") .. " (" .. #character.notes .. ")\n"
             for _i, note in ipairs(character.notes) do
-                parts[#parts + 1] = "  ◆ " .. getNoteText(note) .. "\n\n"
+                parts[#parts + 1] = "  ◆ " .. getNoteText(note) .. "\n"
             end
         else
             parts[#parts + 1] = "\n  " .. _("No notes yet.") .. "\n"
@@ -2305,7 +2382,7 @@ function CharacterTracker:showObjectCandidates(candidates)
     local ids = {}
     for _, object in ipairs(candidates) do ids[object.id] = true end
     local handle
-    handle = self:showMenu(_("Choose object"), function()
+    handle = self:showTypedObjectMenu(_("Choose object"), function()
         local items = {}
         self:sortCharacters()
         for _, object in ipairs(self.characters) do
@@ -2314,6 +2391,7 @@ function CharacterTracker:showObjectCandidates(candidates)
                 items[#items + 1] = {
                     text = candidate.name,
                     mandatory = getEntityLabel(candidate),
+                    character = candidate,
                     callback = function()
                         if not self:getCharacterIndex(candidate) then return end
                         handle.close()
@@ -2323,7 +2401,7 @@ function CharacterTracker:showObjectCandidates(candidates)
             end
         end
         return items
-    end, nil, true)
+    end, true, true)
     return handle
 end
 
@@ -2391,7 +2469,8 @@ function CharacterTracker:onShowCharacterList()
     self:showCharacterList()
 end
 
-function CharacterTracker:showCharacterList()
+-- Share the native tabbed header and filtering between multi-type object lists.
+function CharacterTracker:showTypedObjectMenu(title, build_items, object_bound, select_nonempty, show_type_in_title)
     local ButtonTable = require("ui/widget/buttontable")
     local TitleBar = require("ui/widget/titlebar")
     local VerticalGroup = require("ui/widget/verticalgroup")
@@ -2399,14 +2478,27 @@ function CharacterTracker:showCharacterList()
     local handle
     local closed = false
     local tab_specs = {
-        { key = "character", label = _("Characters"), empty = _("No characters tracked yet.") },
-        { key = "location", label = _("Locations"), empty = _("No locations tracked yet.") },
-        { key = "faction", label = _("Factions"), empty = _("No factions tracked yet.") },
+        { key = "character", label = _("Characters"), empty = _("No characters tracked yet."), available = _("No characters available.") },
+        { key = "location", label = _("Locations"), empty = _("No locations tracked yet."), available = _("No locations available.") },
+        { key = "faction", label = _("Factions"), empty = _("No factions tracked yet."), available = _("No factions available.") },
     }
+    if select_nonempty then
+        local items = build_items()
+        for _, spec in ipairs(tab_specs) do
+            local found = false
+            for _, item in ipairs(items) do
+                if getEntityType(item.character) == spec.key then found = true; break end
+            end
+            if found then active_type = spec.key; break end
+        end
+    end
     local row = {}
     local function getTitle()
+        local current_title = type(title) == "function" and title() or title
         for _i, spec in ipairs(tab_specs) do
-            if active_type == spec.key then return _("Objects") .. " - " .. spec.label end
+            if active_type == spec.key then
+                return show_type_in_title and current_title .. " - " .. spec.label or current_title
+            end
         end
     end
     local title_bar = TitleBar:new{
@@ -2442,21 +2534,27 @@ function CharacterTracker:showCharacterList()
     end
     handle = self:showMenu(getTitle, function()
         local items = {}
-        for _i, item in ipairs(self:buildCharacterListItems()) do
+        for _i, item in ipairs(build_items()) do
             if getEntityType(item.character) == active_type then items[#items + 1] = item end
         end
         if #items == 0 then
             for _i, spec in ipairs(tab_specs) do
                 if active_type == spec.key then
-                    items[1] = { text = spec.empty, enabled = false }
+                    items[1] = { text = select_nonempty and spec.available or spec.empty, enabled = false }
                     break
                 end
             end
         end
         return items
-    end, function() closed = true end, false, header)
+    end, function() closed = true end, object_bound, header)
     handle.tabs = tabs
     return handle
+end
+
+function CharacterTracker:showCharacterList()
+    return self:showTypedObjectMenu(_("Objects"), function()
+        return self:buildCharacterListItems()
+    end, false, false, true)
 end
 
 function CharacterTracker:buildCharacterListItems()
