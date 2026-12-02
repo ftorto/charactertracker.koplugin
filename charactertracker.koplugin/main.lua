@@ -98,6 +98,7 @@ RELATIONSHIP_LABELS.from_location = _("From location")
 RELATIONSHIP_LABELS.belongs_to_faction = _("Belongs to faction")
 RELATIONSHIP_LABELS.inside_location = _("Inside location")
 RELATIONSHIP_LABELS.inside_faction = _("Inside faction")
+RELATIONSHIP_LABELS.present_in = _("Present in")
 
 local ENTITY_TYPES = {
     { key = "character", label = _("Character") },
@@ -129,6 +130,8 @@ local function getEntityLinkType(source, target)
         return "inside_location"
     elseif source_type == "faction" and target_type == "faction" then
         return "inside_faction"
+    elseif source_type == "faction" and target_type == "location" then
+        return "present_in"
     end
     return nil
 end
@@ -1704,7 +1707,8 @@ function CharacterTracker:showAddRelationshipPicker(character, on_done)
         local others = {}
         for _i, char in ipairs(self.characters) do
             if char ~= character and (getEntityType(character) == "character"
-                or getEntityType(char) == getEntityType(character)) then
+                or getEntityType(char) == getEntityType(character)
+                or (getEntityType(character) == "faction" and getEntityType(char) == "location")) then
                 others[#others + 1] = char
             end
         end
@@ -1741,7 +1745,8 @@ function CharacterTracker:showRelationshipTypePicker(character, target, on_done,
     local types = {}
     for _, rt in ipairs(RELATIONSHIP_TYPES) do types[#types + 1] = rt end
     if on_select then
-        for _, key in ipairs({ "from_location", "belongs_to_faction", "inside_location", "inside_faction" }) do
+        for _, key in ipairs({ "from_location", "belongs_to_faction", "inside_location", "inside_faction",
+            "present_in" }) do
             types[#types + 1] = { key = key, label = RELATIONSHIP_LABELS[key] }
         end
     end

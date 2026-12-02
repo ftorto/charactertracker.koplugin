@@ -58,8 +58,9 @@ Open lists and sheets refresh after changes; removed-object sheets close.
 
 ## Relationships and navigation
 
-Create predefined or custom directed links, including character/location/faction
-links. The manager and sheet distinguish outgoing (→) and incoming (←) links.
+Create predefined or custom directed links between characters, locations and
+factions. A faction can be linked to a location as **Present in**. The manager
+and sheet distinguish outgoing (→) and incoming (←) links.
 Tapping a manager row opens an **action dialog**, not a direct jump. Its title
 shows `source → target`; **Open '<target>'** opens the resolved target's sheet
 (also for an incoming row, whose target is the current object).

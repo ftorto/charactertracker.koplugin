@@ -169,16 +169,29 @@ test("UI relationship picker refreshes the selected tab and closes with its sour
     tabs[2].callback(); eq(handle.menu.closed, true)
 end)
 
-test("UI faction relationship picker only offers other factions", function()
+test("UI faction relationship picker offers same-type and location targets", function()
     local f, other = entity("f", "Guild", "faction"), entity("o", "Order", "faction")
     local t = tracker({ f, other, entity("a", "Alice"), entity("l", "Castle", "location") })
     local handle = t:showAddRelationshipPicker(f)
     local tabs = handle.tabs.buttons[1]
-    eq(handle.menu.item_table[1].text, "Order")
     tabs[1].callback(); eq(handle.menu.item_table[1].enabled, false)
-    tabs[2].callback(); eq(handle.menu.item_table[1].enabled, false)
+    tabs[2].callback(); eq(handle.menu.item_table[1].text, "Castle")
     tabs[3].callback(); handle.menu.item_table[1].callback()
     eq(f.relationships[1].target_id, "o"); eq(f.relationships[1].type, "inside_faction")
+end)
+
+test("UI faction relationship picker adds a present-in link to a location", function()
+    local faction, location = entity("f", "Guild", "faction"), entity("l", "Castle", "location")
+    local t = tracker({ faction, location })
+    local handle = t:showAddRelationshipPicker(faction)
+    local tabs = handle.tabs.buttons[1]
+
+    tabs[2].callback()
+    eq(handle.menu.item_table[1].text, "Castle")
+    handle.menu.item_table[1].callback()
+
+    eq(faction.relationships[1].target_id, "l")
+    eq(faction.relationships[1].type, "present_in")
 end)
 
 test("UI ambiguous picker filters candidates with independently refreshed tabs", function()
@@ -422,6 +435,18 @@ test("UI changes a relationship to a custom type and back to a special type", fu
     eq(a.relationships[1].type, "rival")
     list.item_table[1].callback(); button(last(), "Change type")(); button(last(), "From location")()
     eq(a.relationships[1].type, "from_location")
+end)
+
+test("UI changes a faction-to-location relationship to present in", function()
+    local faction, location = entity("f", "Guild", "faction"), entity("l", "Castle", "location")
+    faction.relationships = { { target_id = "l", type = "custom" } }
+    local t = tracker({ faction, location })
+
+    t:showRelationshipManager(faction).menu.item_table[1].callback()
+    button(last(), "Change type")()
+    button(last(), "Present in")()
+
+    eq(faction.relationships[1].type, "present_in")
 end)
 
 test("UI type editing cannot mutate deleted or shifted relationships", function()
