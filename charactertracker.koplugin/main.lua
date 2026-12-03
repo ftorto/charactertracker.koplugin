@@ -1572,7 +1572,7 @@ function CharacterTracker:showRelationshipManager(character, on_close)
                     mandatory = source and getEntityLabel(source),
                     callback = function()
                         local index = source and self:relationshipIndex(source, edge)
-                        if index then self:showRelationshipActionsDialog(source, index) end
+                        if index then self:showRelationshipActionsDialog(source, index, nil, character) end
                     end,
                 },
             }
@@ -1603,7 +1603,7 @@ function CharacterTracker:showRelationshipManager(character, on_close)
     return handle
 end
 
-function CharacterTracker:showRelationshipActionsDialog(character, rel_index, on_done)
+function CharacterTracker:showRelationshipActionsDialog(character, rel_index, on_done, viewed_object)
     if not self:getCharacterIndex(character) then return end
     local rel = character.relationships[rel_index]
     if not rel then return end
@@ -1612,16 +1612,18 @@ function CharacterTracker:showRelationshipActionsDialog(character, rel_index, on
     local target = self:resolveRelationshipTarget(rel)
     local target_name = target and target.name or rel.target or _("Unknown")
     local label = getRelationshipLabel(rel.type)
+    -- Navigation uses the opposite endpoint; edits still use the stored source.
+    local open_target = viewed_object == target and character or target
 
     local dialog
     local buttons = {}
     if target then
         buttons[#buttons + 1] = {
             {
-                text = T(_("Open '%1'"), target_name),
+                text = T(_("Open '%1'"), open_target.name),
                 callback = function()
                     UIManager:close(dialog)
-                    self:showCharacterDetail(target)
+                    self:showCharacterDetail(open_target)
                 end,
             },
         }
@@ -2173,7 +2175,7 @@ function CharacterTracker:buildCharacterDetailText(character)
         local incoming = self:getIncomingRelationships(character)
         if #outgoing > 0 or #incoming > 0 then
             parts[#parts + 1] = sep .. "\n"
-            parts[#parts + 1] = "  " .. _("Relationships") .. "\n"
+            parts[#parts + 1] = "  " .. _("Relationships") .. " (" .. (#outgoing + #incoming) .. ")\n"
             local relationship_order = { faction = 1, character = 2, location = 3 }
             local relationship_rows = {}
             for _i, rel in ipairs(outgoing) do
@@ -2587,8 +2589,8 @@ function CharacterTracker:buildCharacterListItems()
     local item_table = self.character_list_cache
     if self._list_dirty or not item_table then
         item_table = {}
+        local entries = {}
         for _i, char in ipairs(self.characters) do
-            local entity = char
             local badges = {}
             -- Stars
             local rating = char.rating or 0
@@ -2616,20 +2618,30 @@ function CharacterTracker:buildCharacterListItems()
             if self:isDisplayOptionVisible("notes") and char.notes and #char.notes > 0 then
                 badges[#badges + 1] = T(_("%1 notes"), #char.notes)
             end
-            local info = ""
+            local info
             if #badges > 0 then
-                info = "  " .. table.concat(badges, " · ")
+                info = table.concat(badges, " · ")
             end
 
-            -- Show aliases below the name
-            local display_name = char.name
-            if char.aliases and #char.aliases > 0 then
-                display_name = char.name .. "\n    aka: " .. table.concat(char.aliases, ", ")
+            local function addEntry(name)
+                entries[#entries + 1] = {
+                    name = name, key = normalizeName(name), character = char, info = info,
+                }
             end
-
+            addEntry(char.name)
+            for _, alias in ipairs(char.aliases or {}) do
+                addEntry(alias)
+            end
+        end
+        table.sort(entries, function(a, b)
+            if a.key == b.key then return a.name < b.name end
+            return a.key < b.key
+        end)
+        for _, entry in ipairs(entries) do
+            local entity = entry.character
             item_table[#item_table + 1] = {
-                text = display_name .. info,
-                mandatory = getEntityLabel(entity),
+                text = entry.name,
+                mandatory = entry.info,
                 character = entity,
                 callback = function()
                     self:showCharacterDetail(entity)

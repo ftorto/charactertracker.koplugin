@@ -97,6 +97,64 @@ test("UI object list has three text tabs with sorted type-only rows", function()
     eq(#t.characters, 4)
 end)
 
+test("UI main list interleaves aliases with names and opens their owning object", function()
+    local a, z = entity("a", "Alpha"), entity("z", "Zulu")
+    local l, f = entity("l", "Castle", "location"), entity("f", "Guild", "faction")
+    z.aliases = { "beta", "Aaron" }; l.aliases = { "Abbey" }; f.aliases = { "Order" }
+    local t = tracker({ z, f, l, a })
+    local handle = t:showCharacterList()
+    local cases = {
+        { names = { "Aaron", "Alpha", "beta", "Zulu" }, objects = { z, a, z, z }, label = "Character" },
+        { names = { "Abbey", "Castle" }, objects = { l, l }, label = "Location" },
+        { names = { "Guild", "Order" }, objects = { f, f }, label = "Faction" },
+    }
+    for tab, case in ipairs(cases) do
+        handle.tabs.buttons[1][tab].callback()
+        eq(#handle.menu.item_table, #case.names)
+        for i, name in ipairs(case.names) do
+            local row, object = handle.menu.item_table[i], case.objects[i]
+            eq(row.text, name)
+            assert(not row.text:find("aka", 1, true))
+            assert(not row.text:find("\n", 1, true))
+            eq(row.mandatory, #object.aliases > 0 and (#object.aliases .. " aliases") or nil)
+            eq(row.character, object)
+            row.callback(); eq(last().title, object.name .. " (" .. case.label .. ")")
+        end
+    end
+    eq(#t.characters, 4)
+end)
+
+test("UI main list keeps names on the left and metadata on the right", function()
+    local a, b = entity("a", "Alice"), entity("b", "Bob")
+    a.aliases = { "Al" }; a.rating = 2; a.role = "main"; a.notes = { "note" }
+    a.relationships = { { target_id = "b", type = "friend" } }
+    b.relationships = { { target_id = "a", type = "friend" } }
+    local t = tracker({ a, b }); local handle = t:showCharacterList()
+    for i, name in ipairs({ "Al", "Alice" }) do
+        local row = handle.menu.item_table[i]
+        eq(row.text, name)
+        eq(row.mandatory, "★★ · Main · 1 aliases · 2 relations · 1 notes")
+        eq(row.character, a)
+        row.callback(); eq(last().title, "Alice (Character)")
+    end
+    eq(handle.menu.item_table[3].text, "Bob")
+    eq(handle.menu.item_table[3].mandatory, "2 relations")
+end)
+
+test("UI main list refreshes alias rows after adding editing and deleting an alias", function()
+    local a = entity("a", "Middle"); local t = tracker({ a })
+    local handle = t:showCharacterList()
+    input(t, "showAddAliasDialog", a, "Zulu", "Add")()
+    eq(#handle.menu.item_table, 2)
+    assert(handle.menu.item_table[2].text:find("Zulu", 1, true) == 1)
+    input(t, "showEditAliasDialog", a, "Alpha", "Save", 1)()
+    eq(#handle.menu.item_table, 2)
+    assert(handle.menu.item_table[1].text:find("Alpha", 1, true) == 1)
+    handle.menu.item_table[1].callback(); eq(last().title, "Middle (Character)")
+    t:confirmDeleteAlias(a, 1); last().ok_callback()
+    eq(#handle.menu.item_table, 1); eq(handle.menu.item_table[1].text, "Middle")
+end)
+
 test("UI empty object tabs stay selectable and refresh after additions", function()
     local t = tracker({})
     local handle = t:showCharacterList()
@@ -219,7 +277,7 @@ test("UI object nature uses text in sheets lists relationships and pickers", fun
     local labels = { a = "Character", b = "Location", c = "Faction" }
     t:showCharacterList()
     for _, row in ipairs(menu().item_table) do
-        eq(row.mandatory, labels[row.character.id]); eq(row.shortcut, nil)
+        eq(row.text, "Alice"); eq(row.mandatory, "2 relations"); eq(row.shortcut, nil)
     end
     for _, object in ipairs({ a, b, c }) do
         t:showCharacterDetail(object)
@@ -242,6 +300,27 @@ test("UI object nature uses text in sheets lists relationships and pickers", fun
         assert(row.mandatory == "Character" or row.mandatory == "Location" or row.mandatory == "Faction")
         eq(row.shortcut, nil)
     end
+end)
+
+test("UI detail relationship heading counts incoming and outgoing links like notes", function()
+    local a, b, c, empty = entity("a", "Alice"), entity("b", "Bob"),
+        entity("c", "Castle", "location"), entity("e", "Empty")
+    a.relationships = { { target_id = "b", type = "friend" } }
+    c.relationships = { { target_id = "a", type = "known" } }
+    a.notes = { "note" }
+    local t = tracker({ a, b, c, empty })
+    t:showCharacterDetail(a)
+    assert(last().text:find("Relationships (2)\n", 1, true))
+    assert(last().text:find("Notes (1)\n", 1, true))
+    for _, object in ipairs({ b, c }) do
+        t:showCharacterDetail(object)
+        assert(last().text:find("Relationships (1)\n", 1, true))
+    end
+    t:showCharacterDetail(empty)
+    assert(not last().text:find("Relationships", 1, true))
+    t.display_settings = { relationships = false }
+    t:showCharacterDetail(a)
+    assert(not last().text:find("Relationships", 1, true))
 end)
 
 test("UI detail relationships group factions characters and locations alphabetically", function()
@@ -322,7 +401,8 @@ test("UI rating rename and deletion refresh every open list and sheet", function
     eq(list.item_table[1].character.id, "a")
     t:showCharacterDetail(a); local sheet = last()
     button(sheet, "★ Rate")(); button(last(), "★★★")()
-    assert(list.item_table[1].text:find("★★★", 1, true))
+    eq(list.item_table[1].text, "Alpha")
+    assert(list.item_table[1].mandatory:find("★★★", 1, true))
     assert(sheet.text:find("★★★", 1, true))
     input(t, "showRenameDialog", a, "Zzz", "Rename")()
     eq(list.item_table[2].character.id, "a"); assert(sheet.title:find("Zzz", 1, true))
@@ -369,7 +449,7 @@ test("UI Nature cycles in one tap and refreshes despite failed save", function()
         eq(list.item_table[1].character.entity_type, kind)
         local label = kind == "location" and "Location" or kind == "faction" and "Faction" or "Character"
         eq(sheet.title, "Alpha (" .. label .. ")")
-        eq(list.item_table[1].mandatory, label)
+        eq(list.item_table[1].mandatory, nil)
         eq(list.item_table[1].shortcut, nil)
     end
     eq(t._dirty, true)
@@ -387,7 +467,9 @@ test("UI Merge picker filters sorts confirms and refreshes detached dirty graph"
     eq(picker.item_table[2].text, "Zulu"); picker.item_table[2].callback()
     local confirm = last(); assert(confirm.text:find("Keeper", 1, true)); assert(confirm.text:find("Zulu", 1, true))
     eq(#t.characters, 4); confirm.ok_callback()
-    eq(#t.characters, 3); eq(#list.item_table, 2); eq(absorbed_sheet.closed, true)
+    eq(#t.characters, 3); eq(#list.item_table, 3); eq(absorbed_sheet.closed, true)
+    eq(list.item_table[3].character, t:getCharacterByName("Keeper"))
+    list.item_table[3].callback(); eq(last().title, "Keeper (Character)")
     assert(sheet.text:find("Zulu", 1, true)); eq(t._dirty, true)
     button(sheet, "★ Rate")(); button(last(), "★★★★★")()
     eq(t:getCharacterByName("Keeper").rating, 5); eq(a.rating, 0)
@@ -540,17 +622,20 @@ test("UI highlight immediately creates a default character without storing an an
     eq(#t.characters, 1); assert(last().title:find("Éowyn", 1, true))
 end)
 
-test("UI relationship rows open actions before explicitly opening the resolved target", function()
+test("UI relationship rows open the other endpoint from either direction", function()
     local a, b = entity("a", "A"), entity("b", "B", "location")
     a.relationships = { { target_id = "b", type = "located" } }
     local t = tracker({ a, b })
-    for _, object in ipairs({ a, b }) do
-        t:showRelationshipManager(object)
+    for _, case in ipairs({
+        { object = a, open = "Open 'B'", title = "B (Location)" },
+        { object = b, open = "Open 'A'", title = "A (Character)" },
+    }) do
+        t:showRelationshipManager(case.object)
         menu().item_table[1].callback()
         local actions = last()
         eq(actions.title, "A → B (Located)")
-        button(actions, "Open 'B'")()
-        assert(last().title:find("B", 1, true)); assert(last().text)
+        button(actions, case.open)()
+        eq(last().title, case.title); assert(last().text)
     end
 end)
 
@@ -705,8 +790,10 @@ test("UI display toggles update already open sheets and lists", function()
     t.ui.doc_settings = { saveSetting = function() end }
     t:showCharacterList(); local list = menu()
     t:showCharacterDetail(a); local sheet = last()
+    eq(list.item_table[1].text, "A"); eq(list.item_table[1].mandatory, "★★★★★")
     t:showDisplaySettings(); menu().item_table[1].callback()
-    assert(not sheet.text:find("Rating", 1, true)); assert(not list.item_table[1].text:find("★", 1, true))
+    assert(not sheet.text:find("Rating", 1, true))
+    eq(list.item_table[1].text, "A"); eq(list.item_table[1].mandatory, nil)
     for _, row in ipairs(sheet.buttons_table) do
         for _, b in ipairs(row) do assert(b.text ~= "★ Rate") end
     end
