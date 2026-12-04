@@ -119,9 +119,45 @@ test("UI editing legacy and string notes preserves their representation and meta
     local a = entity("a", "Alice"); a.notes = { { text = "old", page = 42 }, "old string" }
     local t = tracker({ a })
     input(t, "showEditNoteDialog", a, "new", "Save", 1)()
-    eq(type(a.notes[1]), "table"); eq(a.notes[1].text, "new"); eq(a.notes[1].page, 42)
+    eq(type(a.notes[1]), "table"); eq(a.notes[1].text, "New"); eq(a.notes[1].page, 42)
     input(t, "showEditNoteDialog", a, "new string", "Save", 2)()
-    eq(a.notes[2], "new string")
+    eq(a.notes[2], "New string")
+end)
+
+test("UI saving a note capitalises only its first character", function()
+    local a = entity("a", "Alice")
+    local t = tracker({ a })
+    input(t, "showAddNoteDialog", a, "  new note  ", "Save")()
+    eq(a.notes[1], "New note")
+    input(t, "showAddNoteDialog", a, "éowyn rides", "Save")()
+    eq(a.notes[2], "Éowyn rides")
+    eq(t._dirty, true)
+end)
+
+test("UI primary name selection swaps an alias with the current name", function()
+    local a = entity("a", "Arya")
+    a.aliases = { "Cat", "Arry" }
+    local t = tracker({ a })
+    t:showPrimaryNameDialog(a)
+    eq(last().title, "Primary name of 'Arya'")
+    button(last(), "Cat")()
+    eq(a.name, "Cat"); eq(a.aliases[1], "Arya"); eq(a.aliases[2], "Arry")
+    eq(t:getCharacterByName("Cat"), a); eq(t:getCharacterByName("Arya"), a)
+    eq(t._dirty, true)
+    t:showPrimaryNameDialog(a)
+    button(last(), "Cat")()
+    eq(a.name, "Cat"); eq(a.aliases[1], "Arya")
+end)
+
+test("UI primary name selection rejects a shifted alias index", function()
+    local a = entity("a", "Arya")
+    a.aliases = { "Cat", "Arry" }
+    local t = tracker({ a })
+    t:showPrimaryNameDialog(a)
+    local choose = button(last(), "Cat")
+    table.remove(a.aliases, 1)
+    choose()
+    eq(a.name, "Arya"); eq(a.aliases[1], "Arry"); eq(#a.aliases, 1)
 end)
 
 test("UI adding a namesake pins a previously unique untyped relationship", function()
@@ -175,9 +211,9 @@ test("UI main list interleaves aliases with names and opens their owning object"
     local t = tracker({ z, f, l, a })
     local handle = t:showCharacterList()
     local cases = {
-        { names = { "Aaron", "Alpha", "beta", "Zulu" }, objects = { z, a, z, z }, label = "Character" },
-        { names = { "Abbey", "Castle" }, objects = { l, l }, label = "Location" },
-        { names = { "Guild", "Order" }, objects = { f, f }, label = "Faction" },
+        { names = { "Aaron", "Alpha ★", "beta", "Zulu ★" }, objects = { z, a, z, z }, label = "Character" },
+        { names = { "Abbey", "Castle ★" }, objects = { l, l }, label = "Location" },
+        { names = { "Guild ★", "Order" }, objects = { f, f }, label = "Faction" },
     }
     for tab, case in ipairs(cases) do
         handle.tabs.buttons[1][tab].callback()
@@ -201,14 +237,14 @@ test("UI main list keeps names on the left and metadata on the right", function(
     a.relationships = { { target_id = "b", type = "friend" } }
     b.relationships = { { target_id = "a", type = "friend" } }
     local t = tracker({ a, b }); local handle = t:showCharacterList()
-    for i, name in ipairs({ "Al", "Alice" }) do
+    for i, name in ipairs({ "Al", "Alice ★" }) do
         local row = handle.menu.item_table[i]
         eq(row.text, name)
         eq(row.mandatory, "★★ · Main · 1 aliases · 2 relations · 1 notes")
         eq(row.character, a)
         row.callback(); eq(last().title, "Alice (Character)")
     end
-    eq(handle.menu.item_table[3].text, "Bob")
+    eq(handle.menu.item_table[3].text, "Bob ★")
     eq(handle.menu.item_table[3].mandatory, "2 relations")
 end)
 
@@ -223,7 +259,7 @@ test("UI main list refreshes alias rows after adding editing and deleting an ali
     assert(handle.menu.item_table[1].text:find("Alpha", 1, true) == 1)
     handle.menu.item_table[1].callback(); eq(last().title, "Middle (Character)")
     t:confirmDeleteAlias(a, 1); last().ok_callback()
-    eq(#handle.menu.item_table, 1); eq(handle.menu.item_table[1].text, "Middle")
+    eq(#handle.menu.item_table, 1); eq(handle.menu.item_table[1].text, "Middle ★")
 end)
 
 test("UI empty object tabs stay selectable and refresh after additions", function()
@@ -350,22 +386,22 @@ test("UI object nature uses text in sheets lists relationships and pickers", fun
     local labels = { a = "Character", b = "Location", c = "Faction" }
     t:showCharacterList()
     for _, row in ipairs(menu().item_table) do
-        eq(row.text, "Alice"); eq(row.mandatory, "2 relations"); eq(row.shortcut, nil)
+        eq(row.text, "Alice ★"); eq(row.mandatory, "2 relations"); eq(row.shortcut, nil)
     end
     for _, object in ipairs({ a, b, c }) do
         t:showCharacterDetail(object)
         eq(last().title, object.name .. " (" .. labels[object.id] .. ")")
     end
     local detail = t:buildCharacterDetailText(a)
-    assert(detail:find("[Location] Castle", 1, true))
-    assert(detail:find("[Faction] Guild", 1, true))
+    assert(detail:find("from_location ... Castle [Location]", 1, true))
+    assert(detail:find("knows ... Guild [Faction]", 1, true))
     t:showRelationshipManager(a)
     eq(menu().item_table[1].mandatory, "Faction")
     eq(menu().item_table[2].mandatory, "Location")
     eq(menu().item_table[1].shortcut, nil); eq(menu().item_table[2].shortcut, nil)
     t:showAddRelationshipPicker(a)
     for _, row in ipairs(menu().item_table) do
-        eq(row.mandatory, row.text == "Castle" and "Location" or "Faction")
+        eq(row.mandatory, nil)
         eq(row.shortcut, nil)
     end
     t:showObjectCandidates({ a, b, c })
@@ -474,7 +510,7 @@ test("UI rating rename and deletion refresh every open list and sheet", function
     eq(list.item_table[1].character.id, "a")
     t:showCharacterDetail(a); local sheet = last()
     button(sheet, "★ Rate")(); button(last(), "★★★")()
-    eq(list.item_table[1].text, "Alpha")
+    eq(list.item_table[1].text, "Alpha ★")
     assert(list.item_table[1].mandatory:find("★★★", 1, true))
     assert(sheet.text:find("★★★", 1, true))
     input(t, "showRenameDialog", a, "Zzz", "Rename")()
@@ -502,7 +538,7 @@ test("UI note manager refreshes once and preserves explicit completion callbacks
     local original, calls = manager.switchItemTable, 0
     manager.switchItemTable = function(self, ...) calls = calls + 1; return original(self, ...) end
     manager.item_table[1].callback(); local d = last(); d.input = "new note"; button(d, "Save")()
-    eq(calls, 1); eq(sheet.reinits, 1); eq(a.notes[1], "new note")
+    eq(calls, 1); eq(sheet.reinits, 1); eq(a.notes[1], "New note")
     local called = 0
     t:showRatingDialog(a, function() called = called + 1 end); button(last(), "★★★★★")()
     eq(called, 1)
@@ -802,7 +838,7 @@ test("UI object managers follow current IDs after import and close when removed"
     eq(#relations.menu.item_table, 2); assert(sheet.text:find("★★★★", 1, true))
     notes.menu.item_table[#notes.menu.item_table].callback()
     local d = last(); d.input = "live"; button(d, "Save")()
-    eq(t:currentObject("a").notes[3], "live"); eq(#a.notes, 1)
+    eq(t:currentObject("a").notes[3], "Live"); eq(#a.notes, 1)
     local current = t:currentObject("a"); t:deleteCharacter(current); last().ok_callback()
     eq(notes.menu.closed, true); eq(aliases.menu.closed, true); eq(relations.menu.closed, true)
     eq(sheet.closed, true); eq(count(t), 0)
@@ -866,10 +902,10 @@ test("UI display toggles update already open sheets and lists", function()
     t.ui.doc_settings = { saveSetting = function() end }
     t:showCharacterList(); local list = menu()
     t:showCharacterDetail(a); local sheet = last()
-    eq(list.item_table[1].text, "A"); eq(list.item_table[1].mandatory, "★★★★★")
+    eq(list.item_table[1].text, "A ★"); eq(list.item_table[1].mandatory, "★★★★★")
     t:showDisplaySettings(); menu().item_table[1].callback()
     assert(not sheet.text:find("Rating", 1, true))
-    eq(list.item_table[1].text, "A"); eq(list.item_table[1].mandatory, nil)
+    eq(list.item_table[1].text, "A ★"); eq(list.item_table[1].mandatory, nil)
     for _, row in ipairs(sheet.buttons_table) do
         for _, b in ipairs(row) do assert(b.text ~= "★ Rate") end
     end

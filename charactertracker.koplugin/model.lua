@@ -33,6 +33,11 @@ local function nonemptyString(value)
     return type(value) == "string" and value:find("%S") ~= nil
 end
 
+local function defaultNormalize(name)
+    if type(name) ~= "string" then return "" end
+    return (name:gsub("^%s*(.-)%s*$", "%1")):lower()
+end
+
 --- Validate a decoded array and return a detached normalized snapshot.
 --- Invalid data returns nil, error; it is never silently replaced or filtered.
 --- Missing legacy collections default to arrays; malformed present ones fail.
@@ -95,6 +100,20 @@ function model.normalize(objects)
         for _, field in ipairs({ "aliases", "notes", "relationships" }) do
             if object[field] == nil then set(field, {}) end
         end
+        -- Persisted aliases are a set of alternate names: drop repetitions and
+        -- the primary name itself, keeping the first spelling of each alias.
+        local aliases, seen = {}, {}
+        local name_key = defaultNormalize(object.name)
+        for _, alias in ipairs(object.aliases) do
+            local key = defaultNormalize(alias)
+            if key ~= name_key and not seen[key] then
+                seen[key] = true
+                aliases[#aliases + 1] = alias
+            end
+        end
+        if #aliases ~= #object.aliases then
+            object.aliases, changed = aliases, true
+        end
         for index, note in ipairs(object.notes) do
             if type(note) == "table" then
                 local has_metadata = false
@@ -112,11 +131,6 @@ function model.normalize(objects)
         if object.role == nil then set("role", "") end
     end
     return result, changed
-end
-
-local function defaultNormalize(name)
-    if type(name) ~= "string" then return "" end
-    return (name:gsub("^%s*(.-)%s*$", "%1")):lower()
 end
 
 --- Return every matching object once, optionally restricted to its type.
@@ -202,16 +216,12 @@ local function mergeMetadata(destination, source, normalize)
     destination.rating = math.max(destination.rating, source.rating)
     if destination.role == "" then
         destination.role = model.copy(source.role)
-    elseif source.role ~= "" and describe(destination.role) ~= describe(source.role) then
-        appendDistinct(destination.notes, "Imported role: " .. describe(source.role), note_keys)
     end
+    -- Conflicting metadata is not turned into synthetic notes: timestamps and
+    -- other bookkeeping fields are noise, and the survivor value is kept.
     for key, value in pairs(source) do
-        if not core_fields[key] then
-            if destination[key] == nil then
-                destination[key] = model.copy(value)
-            elseif describe(destination[key]) ~= describe(value) then
-                appendDistinct(destination.notes, "Imported " .. tostring(key) .. ": " .. describe(value), note_keys)
-            end
+        if not core_fields[key] and destination[key] == nil then
+            destination[key] = model.copy(value)
         end
     end
 end

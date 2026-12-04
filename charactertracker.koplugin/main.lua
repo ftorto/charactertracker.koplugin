@@ -159,6 +159,14 @@ local function getNoteText(note)
     return tostring(note)
 end
 
+--- Capitalise the first character of a saved note, preserving the rest.
+local function capitalizeFirstLetter(text)
+    if type(text) ~= "string" then return text end
+    local first = text:match("^([\1-\127\194-\244][\128-\191]*)")
+    if not first then return text end
+    return Utf8Proc.uppercase_dumb(first) .. text:sub(#first + 1)
+end
+
 -- Delay (seconds) before an edit is written to disk.
 local SAVE_DELAY = 3
 
@@ -978,8 +986,9 @@ function CharacterTracker:addEntity(name, note, entity_type, callback)
         created = os.date("%Y-%m-%d %H:%M"),
     }
 
-    if note and note ~= "" then
-        table.insert(character.notes, note)
+    local note_text = trim(note or "")
+    if note_text ~= "" then
+        table.insert(character.notes, capitalizeFirstLetter(note_text))
     end
 
     local proposed = {}
@@ -1167,6 +1176,7 @@ function CharacterTracker:showAddNoteDialog(character, on_done)
                         if text == "" then return end
 
                         if not self:canEditObject(character) then return end
+                        text = capitalizeFirstLetter(text)
                         character.notes = character.notes or {}
                         character.notes[#character.notes + 1] = text
                         self:markDirty()
@@ -1212,6 +1222,7 @@ function CharacterTracker:showEditNoteDialog(character, note_index, on_done)
                         if text == "" then return end
 
                         if not self:canEditObject(character) or not selected() then return end
+                        text = capitalizeFirstLetter(text)
                         if type(character.notes[note_index]) == "table" then
                             character.notes[note_index].text = text
                         else
@@ -1713,7 +1724,6 @@ function CharacterTracker:showAddRelationshipPicker(character, on_done)
             local source, target = character, char
             items[#items + 1] = {
                 text = target.name,
-                mandatory = getEntityLabel(target),
                 character = target,
                 callback = function()
                     if not self:canEditObject(source) or not self:getCharacterIndex(target) then return end
@@ -2045,6 +2055,73 @@ function CharacterTracker:showRenameDialog(character, on_done)
     dialog:onShowKeyboard()
 end
 
+--- Pick one of the existing names as the object's primary name. Selecting an
+--- alias swaps it with the current name in the stored object.
+function CharacterTracker:showPrimaryNameDialog(character, on_done)
+    if not self:getCharacterIndex(character) then return end
+    local object_id = character.id
+    local current = self:currentObject(object_id)
+    if not current then return end
+    local dialog
+    local buttons = {}
+    local function addChoice(label, alias_index, selected)
+        buttons[#buttons + 1] = {
+            {
+                text = label,
+                callback = function()
+                    UIManager:close(dialog)
+                    local object = self:currentObject(object_id)
+                    if not object or alias_index == nil then return end
+                    if selected and not selected() then return end
+                    self:setPrimaryName(object, alias_index, on_done)
+                end,
+            },
+        }
+    end
+    addChoice(current.name, nil)
+    for index, alias in ipairs(current.aliases or {}) do
+        addChoice(alias, index, self:itemSelection(current, "aliases", index))
+    end
+    buttons[#buttons + 1] = {
+        {
+            text = _("Cancel"),
+            id = "close",
+            callback = function()
+                UIManager:close(dialog)
+            end,
+        },
+    }
+    dialog = ButtonDialog:new{
+        title = T(_("Primary name of '%1'"), current.name),
+        buttons = buttons,
+        tap_close_callback = function() dialog = nil end,
+    }
+    UIManager:show(dialog)
+end
+
+function CharacterTracker:setPrimaryName(character, alias_index, on_done)
+    if not self:getCharacterIndex(character) then return end
+    local selected = self:itemSelection(character, "aliases", alias_index)
+    local alias = character.aliases and character.aliases[alias_index]
+    if not alias or normalizeName(alias) == cachedNameKey(character) then return end
+    if not selected() then return end
+    local old_name = character.name
+    if not self:prepareIdentityChange(character, function(candidate)
+        candidate.name, candidate.aliases[alias_index] = alias, candidate.name
+    end) then return end
+    character.name, character.aliases[alias_index] = alias, old_name
+    normalized_name_cache[character] = nil
+    self.characters_sorted = false
+    self._positions = nil
+    self:markDirty("all")
+    UIManager:show(InfoMessage:new{
+        text = T(_("Primary name: '%1' → '%2'."), old_name, alias),
+        timeout = 2,
+    })
+    if on_done then on_done() end
+    return true
+end
+
 -- ============================================================
 -- RATING & ROLE
 -- ============================================================
@@ -2151,7 +2228,7 @@ function CharacterTracker:buildCharacterDetailText(character)
     end
 
     if character.aliases and #character.aliases > 0 then
-        parts[#parts + 1] = "  " .. _("Aliases") .. ": " .. table.concat(character.aliases, ", ") .. "\n"
+        parts[#parts + 1] = "  aka: " .. table.concat(character.aliases, ", ") .. "\n"
     end
 
     if self:isDisplayOptionVisible("relationships") then
@@ -2164,23 +2241,24 @@ function CharacterTracker:buildCharacterDetailText(character)
             local relationship_rows = {}
             for _i, rel in ipairs(outgoing) do
                 local target = self:resolveRelationshipTarget(rel)
-                local target_nature = target and ("[" .. getEntityLabel(target) .. "] ") or ""
+                local target_nature = target and (" [" .. getEntityLabel(target) .. "]") or ""
                 local name = self:getRelationshipTargetName(rel)
                 relationship_rows[#relationship_rows + 1] = {
                     order = target and relationship_order[getEntityType(target)] or 4,
                     name = normalizeName(name),
-                    text = "  → " .. target_nature .. name .. " (" .. getRelationshipLabel(rel.type, Relationships.isCustom(rel)) .. ")\n",
+                    text = "  → " .. getRelationshipLabel(rel.type, Relationships.isCustom(rel))
+                        .. " ... " .. name .. target_nature .. "\n",
                 }
             end
             for _i, rel in ipairs(incoming) do
                 local source = self.character_by_id[rel.source_id]
-                local source_nature = source and ("[" .. getEntityLabel(source) .. "] ") or ""
+                local source_nature = source and (" [" .. getEntityLabel(source) .. "]") or ""
                 local name = self:getRelationshipSourceName(rel)
                 relationship_rows[#relationship_rows + 1] = {
                     order = source and relationship_order[getEntityType(source)] or 4,
                     name = normalizeName(name),
-                    text = "  ← " .. source_nature .. name .. " ("
-                        .. getRelationshipLabel(Relationships.inverse(rel.type, rel.is_custom), rel.is_custom) .. ")\n",
+                    text = "  ← " .. getRelationshipLabel(Relationships.inverse(rel.type, rel.is_custom), rel.is_custom)
+                        .. " ... " .. name .. source_nature .. "\n",
                 }
             end
             table.sort(relationship_rows, function(a, b)
@@ -2282,6 +2360,15 @@ function CharacterTracker:showCharacterDetail(character)
                 text = _("Merge"),
                 callback = function()
                     self:showMergePicker(character)
+                end,
+            },
+        }
+
+        buttons_table[#buttons_table + 1] = {
+            {
+                text = _("Primary name"),
+                callback = function()
+                    self:showPrimaryNameDialog(character)
                 end,
             },
         }
@@ -2608,14 +2695,15 @@ function CharacterTracker:buildCharacterListItems()
                 info = table.concat(badges, " · ")
             end
 
-            local function addEntry(name)
+            local function addEntry(name, primary)
                 entries[#entries + 1] = {
                     name = name, key = normalizeName(name), character = char, info = info,
+                    primary = primary,
                 }
             end
-            addEntry(char.name)
+            addEntry(char.name, true)
             for _, alias in ipairs(char.aliases or {}) do
-                addEntry(alias)
+                addEntry(alias, false)
             end
         end
         table.sort(entries, function(a, b)
@@ -2625,7 +2713,7 @@ function CharacterTracker:buildCharacterListItems()
         for _, entry in ipairs(entries) do
             local entity = entry.character
             item_table[#item_table + 1] = {
-                text = entry.name,
+                text = entry.primary and (entry.name .. " ★") or entry.name,
                 mandatory = entry.info,
                 character = entity,
                 callback = function()

@@ -118,6 +118,19 @@ test("legacy fields normalize while notes and user metadata survive", function()
     eq(source[1].id, nil)
 end)
 
+test("normalize deduplicates aliases and drops the primary name", function()
+    local object = entity("a", "Arya")
+    object.aliases = { "Arya", "Cat", "cat", "  CAT  ", "ARYA" }
+    local objects, changed = s.model().normalize({ object })
+    assert(objects and changed)
+    eq(#objects[1].aliases, 1)
+    eq(objects[1].aliases[1], "Cat")
+    eq(object.aliases[1], "Arya")
+    local again, changed_again = s.model().normalize(objects)
+    eq(changed_again, false)
+    eq(again[1].aliases[1], "Cat")
+end)
+
 test("ratings become integers in 0 through 5 including nonfinite inputs", function()
     local ratings = { -9, 2.9, "4", 12, "bad", 0/0, math.huge, -math.huge }
     local expected = { 0, 2, 4, 5, 0, 0, 5, 0 }
@@ -253,7 +266,7 @@ test("normal addEntity permits same-name objects of different types", function()
     eq(#tracker.characters, 2)
     local added = tracker:getCharacterByName("rome", "faction")
     assert(added)
-    eq(added.notes[1], "faction note")
+    eq(added.notes[1], "Faction note")
 end)
 
 test("migration preserves ambiguous and dangling legacy links and their metadata", function()

@@ -11,7 +11,7 @@ end
 local sequence = 0
 local function temp()
     sequence = sequence + 1
-    local token = tostring({}):match("0x(%x+)")
+    local token = tostring({}):match("(%x+)$")
     local dir = "/tmp/opencode/charactertracker-storage-" .. os.time() .. "-" .. token .. "-" .. sequence
     assert(os.execute('mkdir "' .. dir .. '"') == 0)
     return dir .. "/characters.json", dir
@@ -188,6 +188,17 @@ test("storage round trips actual JSON files and keeps the previous validated sna
     eq(assert(store.read(path))[1].name, "Changed")
     assert(store.write(path, {})); eq(bytes(path), "[]")
     eq(#assert(store.read(path)), 0)
+end)
+
+test("storage save drops duplicate aliases and the primary name", function()
+    local path = temp()
+    local store = storage{ json = codec(), fs = { makePath = function() return true end } }
+    local a = entity("a", "Arya")
+    a.aliases = { "Cat", "cat", "Arya", "  CAT  ", "Arry" }
+    assert(store.write(path, { a }))
+    local result = assert(store.read(path))
+    eq(#result[1].aliases, 2)
+    eq(result[1].aliases[1], "Cat"); eq(result[1].aliases[2], "Arry")
 end)
 
 test("storage distinguishes a missing database from malformed JSON and object roots", function()

@@ -45,7 +45,7 @@ test("fusion preserves survivor identity and combines aliases notes and conflict
     eq(result[1].notes[1], "first"); eq(result[1].notes[2], "second")
     eq(result[1].notes[3].page, 7); eq(result[1].color, "white")
     local notes = codec.encode(result[1].notes)
-    assert(notes:find("Rider", 1, true)); assert(notes:find("book", 1, true))
+    assert(not notes:find("Imported", 1, true))
     eq(result[1].origin.book, 1); eq(codec.encode(graph), before)
     result[1].origin.book = 8; eq(a.origin.book, 1)
 end)
