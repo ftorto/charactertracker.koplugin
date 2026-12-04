@@ -11,6 +11,16 @@ local function rejects(graph, survivor, absorbed)
     eq(codec.encode(graph), before)
 end
 
+test("fusion retains a custom and a predefined relation with identical text", function()
+    local a, b, target = entity("a", "A"), entity("b", "B"), entity("c", "C")
+    a.relationships = { { target_id = "c", type = "parent of", _charactertracker_relation_v1 = "charactertracker:preset:v1" } }
+    b.relationships = { { target_id = "c", type = "parent of", _charactertracker_relation_v1 = "charactertracker:custom:v1" } }
+    local result = assert(Model.merge({ a, b, target }, "a", "b"))
+    eq(#result[1].relationships, 2)
+    eq(result[1].relationships[1]._charactertracker_relation_v1, "charactertracker:preset:v1")
+    eq(result[1].relationships[2]._charactertracker_relation_v1, "charactertracker:custom:v1")
+end)
+
 -- Missing same-type/identity guards must fail without modifying caller data.
 test("fusion rejects cross-type, missing, identical and duplicate identities", function()
     rejects({ entity("a", "A"), entity("b", "B", "location") }, "a", "b")
@@ -276,6 +286,22 @@ test("inversion coalesces an existing legacy reverse edge and removes original",
     eq(tracker:invertRelationship(a, 1), true)
     eq(#a.relationships, 0); eq(#b.relationships, 1)
     eq(b.relationships[1].detail, "keep"); eq(#tracker.saved[1].relationships, 0)
+end)
+
+test("inversion coalesces only matching inverse presets while preserving custom twins and metadata", function()
+    local a, b = entity("a", "A"), entity("b", "B")
+    a.relationships = { { target_id = "b", type = "parent of", page = 42,
+        _charactertracker_relation_v1 = "charactertracker:preset:v1" } }
+    b.relationships = {
+        { target_id = "a", type = "child of", extra = "keep", _charactertracker_relation_v1 = "charactertracker:preset:v1" },
+        { target_id = "a", type = "child of", _charactertracker_relation_v1 = "charactertracker:custom:v1" },
+    }
+    local t = actionTracker({ a, b }, true)
+    local ok, err = t:invertRelationship(a, 1)
+    eq(ok, nil); eq(err, "injected action write failure"); eq(t._dirty, true)
+    eq(#a.relationships, 0); eq(#b.relationships, 2)
+    eq(b.relationships[1].page, 42); eq(b.relationships[1].extra, "keep")
+    eq(b.relationships[2]._charactertracker_relation_v1, "charactertracker:custom:v1")
 end)
 
 test("inversion preserves unique and conflicting metadata on a reverse edge", function()

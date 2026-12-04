@@ -45,6 +45,34 @@ local function trackerFor(series, seed, fault)
     return tracker, settings, files, writes
 end
 
+test("import and series linking migrate detached legacy graphs before publishing", function()
+    local old, child = entity("old", "Parent"), entity("child", "Child")
+    old.relationships = { { target_id = "child", type = "father", page = 7 } }
+    local t = trackerFor(nil)
+    assert(t:mergeCharacters({ old, child }))
+    eq(t:getCharacterByName("Parent").relationships[1].type, "parent of")
+    eq(old.relationships[1].type, "father")
+
+    local path = "/virtual/series/Example.json"
+    local linked, _, files = trackerFor(nil, { [path] = codec.encode({ old, child }) })
+    assert(linked:linkToSeries("Example", path))
+    local edge = linked:getCharacterByName("Parent").relationships[1]
+    eq(edge.type, "parent of"); eq(edge.page, 7)
+    eq(codec.decode(files[path])[1].relationships[1].type, "parent of")
+end)
+
+test("import retains migrated duplicate edges while coalescing matches across snapshots", function()
+    local old, child = entity("old", "Parent"), entity("child", "Child")
+    old.relationships = { { target_id = "child", type = "father" }, { target_id = "child", type = "mother" } }
+    local t = trackerFor(nil)
+    assert(t:mergeCharacters({ old, child }))
+    local parent = t:getCharacterByName("Parent")
+    eq(#parent.relationships, 2)
+    eq(parent.relationships[1].type, "parent of"); eq(parent.relationships[2].type, "parent of")
+    assert(t:mergeCharacters({ old, child }))
+    eq(#t:getCharacterByName("Parent").relationships, 2)
+end)
+
 test("import merges existing-object relationships, metadata and aliases without touching snapshots", function()
     local a, b = entity("a", "Éowyn"), entity("b", "Rohan", "location")
     a.notes = { "first" }; a.role = "Captain"; a.rating = 1; a.origin = "old"

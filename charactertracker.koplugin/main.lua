@@ -32,6 +32,7 @@ local T = require("ffi/util").template
 local Utf8Proc = require("ffi/utf8proc")
 local Model = require("model")
 local Storage = require("storage")
+local Relationships = require("relationships")
 
 local CharacterTracker = WidgetContainer:extend{
     name = "charactertracker",
@@ -56,49 +57,44 @@ local CharacterTracker = WidgetContainer:extend{
     _series_cache = nil,
 }
 
--- Relationship type definitions
-local RELATIONSHIP_TYPES = {
-    -- Family
-    { key = "father",   label = _("Father"),   category = "family" },
-    { key = "mother",   label = _("Mother"),   category = "family" },
-    { key = "son",      label = _("Son"),      category = "family" },
-    { key = "daughter", label = _("Daughter"), category = "family" },
-    { key = "brother",  label = _("Brother"),  category = "family" },
-    { key = "sister",   label = _("Sister"),   category = "family" },
-    { key = "spouse",   label = _("Spouse"),   category = "family" },
-    { key = "family",   label = _("Family"),   category = "family" },
-    -- Location
-    { key = "located",     label = _("Located"),     category = "location" },
-
-    -- Social
-    { key = "ally",     label = _("Ally"),     category = "social" },
-    { key = "enemy",    label = _("Enemy"),    category = "social" },
-    { key = "friend",   label = _("Friend"),   category = "social" },
-    { key = "mentor",   label = _("Mentor"),   category = "social" },
-    { key = "servant",  label = _("Servant"),  category = "social" },
-    { key = "master",   label = _("Master"),   category = "social" },
-    { key = "lover",    label = _("Lover"),    category = "social" },
-    -- Custom
-    { key = "custom",   label = _("Custom…"),  category = "other" },
+local RELATIONSHIP_LABELS = {
+    family = _("Family"), ["parent of"] = _("Parent of"), ["child of"] = _("Child of"),
+    ["ancestor of"] = _("Ancestor of"), ["descendant of"] = _("Descendant of"),
+    ["sibling of"] = _("Sibling of"), ["lover of"] = _("Lover of"),
+    ["boss of"] = _("Boss of"), ["works for"] = _("Works for"),
+    ["mentor of"] = _("Mentor of"), ["student of"] = _("Student of"),
+    ally = _("Ally"), enemy = _("Enemy"), friend = _("Friend"),
+    ["member of"] = _("Member of"), ["has member"] = _("Has member"),
+    from = _("From"), ["origin of"] = _("Origin of"), ["lives in"] = _("Lives in"),
+    ["home to"] = _("Home to"), ["part of"] = _("Part of"), contains = _("Contains"),
+    ["based in"] = _("Based in"), ["base of"] = _("Base of"),
 }
 
-local RELATIONSHIP_LABELS = {}
-for _i, relationship in ipairs(RELATIONSHIP_TYPES) do
-    RELATIONSHIP_LABELS[relationship.key] = relationship.label
-end
+-- Plugins cannot install strings into KOReader's central gettext catalog.
+-- Supply French labels locally; other languages use gettext.
+local FRENCH_RELATIONSHIP_LABELS = {
+    family = "Famille", ["parent of"] = "Parent de", ["child of"] = "Enfant de",
+    ["ancestor of"] = "Ancêtre de", ["descendant of"] = "Descendant de",
+    ["sibling of"] = "Frère ou sœur de", ["lover of"] = "En couple avec",
+    ["boss of"] = "Responsable de", ["works for"] = "Travaille pour",
+    ["mentor of"] = "Mentor de", ["student of"] = "Élève de",
+    ally = "Allié", enemy = "Ennemi", friend = "Ami",
+    ["member of"] = "Membre de", ["has member"] = "A pour membre",
+    from = "Originaire de", ["origin of"] = "Origine de", ["lives in"] = "Habite à",
+    ["home to"] = "Lieu de résidence de", ["part of"] = "Fait partie de", contains = "Contient",
+    ["based in"] = "Basé à", ["base of"] = "Base de",
+}
 
-local function getRelationshipLabel(type_key)
-    if type_key and RELATIONSHIP_LABELS[type_key] then
+local function getRelationshipLabel(type_key, is_custom)
+    if not is_custom and type_key and RELATIONSHIP_LABELS[type_key] then
+        local lang = type(_) == "table" and _.current_lang
+        if type(lang) == "string" and (lang == "fr" or lang:match("^fr[_%-]")) then
+            return FRENCH_RELATIONSHIP_LABELS[type_key]
+        end
         return RELATIONSHIP_LABELS[type_key]
     end
     return type_key or _("Unknown")
 end
-
-RELATIONSHIP_LABELS.from_location = _("From location")
-RELATIONSHIP_LABELS.belongs_to_faction = _("Belongs to faction")
-RELATIONSHIP_LABELS.inside_location = _("Inside location")
-RELATIONSHIP_LABELS.inside_faction = _("Inside faction")
-RELATIONSHIP_LABELS.present_in = _("Present in")
 
 local ENTITY_TYPES = {
     { key = "character", label = _("Character") },
@@ -117,23 +113,6 @@ end
 
 local function getEntityLabel(entity)
     return ENTITY_LABELS[getEntityType(entity)] or ENTITY_LABELS.character
-end
-
-local function getEntityLinkType(source, target)
-    local source_type = getEntityType(source)
-    local target_type = getEntityType(target)
-    if source_type == "character" and target_type == "location" then
-        return "from_location"
-    elseif source_type == "character" and target_type == "faction" then
-        return "belongs_to_faction"
-    elseif source_type == "location" and target_type == "location" then
-        return "inside_location"
-    elseif source_type == "faction" and target_type == "faction" then
-        return "inside_faction"
-    elseif source_type == "faction" and target_type == "location" then
-        return "present_in"
-    end
-    return nil
 end
 
 -- Role definitions
@@ -559,6 +538,7 @@ function CharacterTracker:rebuildRelationshipIndex()
                         source = source_name,
                         relationship_index = _j,
                         type = rel.type,
+                        is_custom = Relationships.isCustom(rel),
                     }
                 end
             end
@@ -755,6 +735,9 @@ function CharacterTracker:migrateData(already_normalized)
         for _j = 1, #rels do
             local rel = rels[_j]
             local target = self:resolveRelationshipTarget(rel)
+            if Relationships.migrate(rel, getEntityType(char), target and getEntityType(target)) then
+                changed = true
+            end
             if target and target ~= char and (rel.target_id ~= target.id or rel.target ~= nil) then
                 rel.target_id = target.id
                 rel.target = nil
@@ -771,6 +754,15 @@ function CharacterTracker:migrateData(already_normalized)
         self._list_dirty = true
     end
     return changed
+end
+
+-- Migrate imported data against its own identity index before it is merged with
+-- another dataset. The active tracker and the caller's snapshot stay untouched.
+local function migrateDetached(objects)
+    local snapshot = CharacterTracker:extend{ characters = Model.copy(objects) }
+    local changed, err = snapshot:migrateData(false)
+    if changed == nil then return nil, err end
+    return snapshot.characters
 end
 
 --- Checked storage; failed writes retain dirty state and never reorder the UI model.
@@ -816,7 +808,9 @@ end
 --- Complete, typed import; failure leaves the active graph untouched.
 function CharacterTracker:mergeCharacters(source_chars)
     if not self:canMutate() then return nil, self._load_error end
-    local merged, count = Model.import(self.characters, source_chars, normalizeName)
+    local source, err = migrateDetached(source_chars)
+    if not source then return nil, err end
+    local merged, count = Model.import(self.characters, source, normalizeName)
     if not merged then return nil, count end
     self.characters = merged
     self.characters_sorted = false
@@ -1539,7 +1533,7 @@ function CharacterTracker:showRelationshipManager(character, on_close)
         local relationship_order = { faction = 1, character = 2, location = 3 }
         local relationship_items = {}
         for _i, rel in ipairs(character.relationships) do
-            local label = getRelationshipLabel(rel.type)
+            local label = getRelationshipLabel(rel.type, Relationships.isCustom(rel))
             local target_name = self:getRelationshipTargetName(rel)
             local display = "→ " .. target_name .. " (" .. label .. ")"
             local target = self:resolveRelationshipTarget(rel)
@@ -1559,7 +1553,7 @@ function CharacterTracker:showRelationshipManager(character, on_close)
         end
 
         for _i, rel in ipairs(self:getIncomingRelationships(character)) do
-            local label = getRelationshipLabel(rel.type)
+            local label = getRelationshipLabel(Relationships.inverse(rel.type, rel.is_custom), rel.is_custom)
             local source_name = self:getRelationshipSourceName(rel)
             local display = "← " .. source_name .. " (" .. label .. ")"
             local source = self.character_by_id[rel.source_id]
@@ -1611,7 +1605,7 @@ function CharacterTracker:showRelationshipActionsDialog(character, rel_index, on
 
     local target = self:resolveRelationshipTarget(rel)
     local target_name = target and target.name or rel.target or _("Unknown")
-    local label = getRelationshipLabel(rel.type)
+    local label = getRelationshipLabel(rel.type, Relationships.isCustom(rel))
     -- Navigation uses the opposite endpoint; edits still use the stored source.
     local open_target = viewed_object == target and character or target
 
@@ -1644,13 +1638,13 @@ function CharacterTracker:showRelationshipActionsDialog(character, rel_index, on
             callback = function()
                 UIManager:close(dialog)
                 if not self:canEditObject(character) or not self:relationshipIndex(character, rel) then return end
-                self:showRelationshipTypePicker(character, target or { name = target_name }, nil, function(rel_type)
+                self:showRelationshipTypePicker(character, target or { name = target_name }, nil, function(rel_type, is_custom)
                     if not self:canEditObject(character) or not self:relationshipIndex(character, rel) then return end
-                    if rel.type == rel_type then return end
+                    if rel.type == rel_type and Relationships.isCustom(rel) == is_custom then return end
                     self:ensureIndexes()
                     local resolved = self:resolveRelationshipTarget(rel)
                     for _i, other in ipairs(character.relationships) do
-                        if other ~= rel and other.type == rel_type then
+                        if other ~= rel and other.type == rel_type and Relationships.isCustom(other) == is_custom then
                             local same_id = rel.target_id and other.target_id == rel.target_id
                             local same_resolved = resolved and self:resolveRelationshipTarget(other) == resolved
                             local same_legacy = rel.target and not rel.target_id and not other.target_id
@@ -1661,6 +1655,7 @@ function CharacterTracker:showRelationshipActionsDialog(character, rel_index, on
                             end
                         end
                     end
+                    Relationships.mark(rel, is_custom)
                     rel.type = rel_type
                     self:markDirty("rels")
                     if on_done then on_done() end
@@ -1708,9 +1703,7 @@ function CharacterTracker:showAddRelationshipPicker(character, on_done)
         self:sortCharacters()
         local others = {}
         for _i, char in ipairs(self.characters) do
-            if char ~= character and (getEntityType(character) == "character"
-                or getEntityType(char) == getEntityType(character)
-                or (getEntityType(character) == "faction" and getEntityType(char) == "location")) then
+            if char ~= character then
                 others[#others + 1] = char
             end
         end
@@ -1725,12 +1718,7 @@ function CharacterTracker:showAddRelationshipPicker(character, on_done)
                 callback = function()
                     if not self:canEditObject(source) or not self:getCharacterIndex(target) then return end
                     handle.close()
-                    local link_type = getEntityLinkType(source, target)
-                    if link_type then
-                        self:addRelationship(source, target, link_type, on_done)
-                    else
-                        self:showRelationshipTypePicker(source, target, on_done)
-                    end
+                    self:showRelationshipTypePicker(source, target, on_done)
                 end,
             }
         end
@@ -1744,32 +1732,21 @@ function CharacterTracker:showRelationshipTypePicker(character, target, on_done,
     local buttons = {}
     local row = {}
 
-    local types = {}
-    for _, rt in ipairs(RELATIONSHIP_TYPES) do types[#types + 1] = rt end
-    if on_select then
-        for _, key in ipairs({ "from_location", "belongs_to_faction", "inside_location", "inside_faction",
-            "present_in" }) do
-            types[#types + 1] = { key = key, label = RELATIONSHIP_LABELS[key] }
-        end
-    end
-    for _i, rt in ipairs(types) do
-        if rt.key == "custom" then
-            -- Custom goes as its own row at the end
-        else
-            local relationship_key = rt.key
-            table.insert(row, {
-                text = rt.label,
-                callback = function()
-                    UIManager:close(self._rel_type_picker)
-                    self._rel_type_picker = nil
-                    if on_select then on_select(relationship_key)
-                    else self:addRelationship(character, target, relationship_key, on_done) end
-                end,
-            })
-            if #row >= 3 then
-                table.insert(buttons, row)
-                row = {}
-            end
+    local types = target.id and Relationships.presets(getEntityType(character), getEntityType(target)) or {}
+    for _i, key in ipairs(types) do
+        local relationship_key = key
+        table.insert(row, {
+            text = getRelationshipLabel(key),
+            callback = function()
+                UIManager:close(self._rel_type_picker)
+                self._rel_type_picker = nil
+                if on_select then on_select(relationship_key, false)
+                else self:addRelationship(character, target, relationship_key, on_done, false) end
+            end,
+        })
+        if #row >= 3 then
+            table.insert(buttons, row)
+            row = {}
         end
     end
     if #row > 0 then
@@ -1828,8 +1805,8 @@ function CharacterTracker:showCustomRelationshipDialog(character, target, on_don
                         local rel_type = dialog:getInputText():match("^%s*(.-)%s*$")
                         UIManager:close(dialog)
                         if rel_type == "" then return end
-                        if on_select then on_select(rel_type)
-                        else self:addRelationship(character, target, rel_type, on_done) end
+                        if on_select then on_select(rel_type, true)
+                        else self:addRelationship(character, target, rel_type, on_done, true) end
                     end,
                 },
             },
@@ -1839,18 +1816,20 @@ function CharacterTracker:showCustomRelationshipDialog(character, target, on_don
     dialog:onShowKeyboard()
 end
 
-function CharacterTracker:addRelationship(character, target, rel_type, on_done)
+function CharacterTracker:addRelationship(character, target, rel_type, on_done, is_custom)
     if not self:canMutate() then return nil, self._load_error end
     if not self:getCharacterIndex(character) or not self:getCharacterIndex(target) then
         return nil, "Cannot link a stale object"
     end
+    if character == target then return nil, "Cannot link an object to itself" end
+    is_custom = is_custom == true
     if not character.relationships then
         character.relationships = {}
     end
 
     -- Check for duplicate
     for _i, rel in ipairs(character.relationships) do
-        if rel.target_id == target.id and rel.type == rel_type then
+        if rel.target_id == target.id and rel.type == rel_type and Relationships.isCustom(rel) == is_custom then
             UIManager:show(InfoMessage:new{
                 text = T(_("Relationship already exists.")),
             })
@@ -1858,13 +1837,15 @@ function CharacterTracker:addRelationship(character, target, rel_type, on_done)
         end
     end
 
-    character.relationships[#character.relationships + 1] = {
+    local edge = {
         target_id = target.id,
         type = rel_type,
     }
+    Relationships.mark(edge, is_custom)
+    character.relationships[#character.relationships + 1] = edge
     self:markDirty("rels")
 
-    local label = getRelationshipLabel(rel_type)
+    local label = getRelationshipLabel(rel_type, is_custom)
     UIManager:show(InfoMessage:new{
         text = T(_("Added: '%1' — %2 → '%3'"), character.name, label, target.name),
         timeout = 2,
@@ -1888,9 +1869,11 @@ function CharacterTracker:invertRelationship(character, rel_index, on_done)
     end
     if target == character then return nil, "Cannot invert a self relationship" end
 
+    local inverse_type = Relationships.inverse(rel.type, Relationships.isCustom(rel))
     local reverse
     for _i, existing in ipairs(target.relationships or {}) do
-        if existing.type == rel.type and self:resolveRelationshipTarget(existing) == character then
+        if existing.type == inverse_type and Relationships.isCustom(existing) == Relationships.isCustom(rel)
+            and self:resolveRelationshipTarget(existing) == character then
             reverse = existing
             break
         end
@@ -1901,6 +1884,7 @@ function CharacterTracker:invertRelationship(character, rel_index, on_done)
     end
     if not reverse then
         reverse = Model.copy(rel)
+        reverse.type = inverse_type
         reverse.target_id, reverse.target, reverse.target_type = character.id, nil, nil
         target.relationships[#target.relationships + 1] = reverse
     else
@@ -1914,7 +1898,7 @@ function CharacterTracker:invertRelationship(character, rel_index, on_done)
 
     UIManager:show(InfoMessage:new{
         text = T(_("Inverted: '%1' — %2 → '%3'"), target.name,
-            getRelationshipLabel(rel.type), character.name),
+            getRelationshipLabel(inverse_type, Relationships.isCustom(rel)), character.name),
         timeout = 2,
     })
     if on_done then on_done() end
@@ -1925,7 +1909,7 @@ function CharacterTracker:confirmDeleteRelationship(character, rel_index, on_don
     if not self:getCharacterIndex(character) then return end
     local rel = character.relationships[rel_index]
     if not rel then return end
-    local label = getRelationshipLabel(rel.type)
+    local label = getRelationshipLabel(rel.type, Relationships.isCustom(rel))
 
     UIManager:show(ConfirmBox:new{
         text = T(_("Delete relationship?\n\n%1 → %2 (%3)"), character.name,
@@ -2185,7 +2169,7 @@ function CharacterTracker:buildCharacterDetailText(character)
                 relationship_rows[#relationship_rows + 1] = {
                     order = target and relationship_order[getEntityType(target)] or 4,
                     name = normalizeName(name),
-                    text = "  → " .. target_nature .. name .. " (" .. getRelationshipLabel(rel.type) .. ")\n",
+                    text = "  → " .. target_nature .. name .. " (" .. getRelationshipLabel(rel.type, Relationships.isCustom(rel)) .. ")\n",
                 }
             end
             for _i, rel in ipairs(incoming) do
@@ -2195,7 +2179,8 @@ function CharacterTracker:buildCharacterDetailText(character)
                 relationship_rows[#relationship_rows + 1] = {
                     order = source and relationship_order[getEntityType(source)] or 4,
                     name = normalizeName(name),
-                    text = "  ← " .. source_nature .. name .. " (" .. getRelationshipLabel(rel.type) .. ")\n",
+                    text = "  ← " .. source_nature .. name .. " ("
+                        .. getRelationshipLabel(Relationships.inverse(rel.type, rel.is_custom), rel.is_custom) .. ")\n",
                 }
             end
             table.sort(relationship_rows, function(a, b)
@@ -2825,7 +2810,9 @@ local function stageBookData(self)
         if status.source ~= "missing" then
             local normalized, err = Model.import(objects, {}, normalizeName)
             if not normalized then return nil, err end
-            return normalized, status, path, candidates
+            local migrated, migration_err = migrateDetached(normalized)
+            if not migrated then return nil, migration_err end
+            return migrated, status, path, candidates
         end
     end
     if not candidates[1] then return nil, "no per-book database path" end
@@ -2876,6 +2863,8 @@ function CharacterTracker:linkToSeries(series_name, explicit_path)
     local path = explicit_path or self:getSeriesDir() .. "/" .. seriesFileName(series_name)
     local target, status = self:loadCharactersFromFile(path)
     if not target then return transitionFailed(self, restore, status) end
+    target, err = migrateDetached(target)
+    if not target then return transitionFailed(self, restore, err) end
     local merged, count = Model.import(target, self.characters, normalizeName)
     if not merged then return transitionFailed(self, restore, count) end
     local saved

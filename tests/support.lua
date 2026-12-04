@@ -81,7 +81,9 @@ end
 package.preload["libs/libkoreader-lfs"] = function() return {} end
 package.preload.logger = function() return { warn = function() end } end
 package.preload.json = function() return {} end
-package.preload.gettext = function() return function(text) return text end end
+package.preload.gettext = function()
+    return setmetatable({ current_lang = "C" }, { __call = function(_, text) return text end })
+end
 package.preload["ffi/util"] = function()
     return { template = function(text, ...)
         local args = { ... }

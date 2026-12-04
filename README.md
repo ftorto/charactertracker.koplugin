@@ -58,18 +58,64 @@ Open lists and sheets refresh after changes; removed-object sheets close.
 
 ## Relationships and navigation
 
-Create predefined or custom directed links between characters, locations and
-factions. A faction can be linked to a location as **Present in**. The manager
-and sheet distinguish outgoing (→) and incoming (←) links.
+Create predefined or custom directed links between any two different characters,
+locations or factions. Choose the target, then a relationship type. The available
+presets depend on both endpoint types; **Custom…** accepts a literal label for
+every pair. French preset labels are available when KOReader is set to French.
+The manager and sheet distinguish outgoing (→) and incoming (←) links.
+
+| Source → target | Predefined labels |
+| --- | --- |
+| Character → character | family, parent of, child of, ancestor of, descendant of, sibling of, lover of, boss of, works for, mentor of, student of, ally, enemy, friend |
+| Character → faction | member of, ally, enemy |
+| Faction → character | has member, ally, enemy |
+| Character → location | from, lives in |
+| Location → character | origin of, home to |
+| Faction → faction | ally, enemy, part of, contains |
+| Faction → location | based in |
+| Location → faction | base of |
+| Location → location | part of, contains |
+
+An incoming predefined link shows the reciprocal: for example, `A → B (parent
+of)` appears as `B ← A (child of)` from B. **Invert** swaps endpoints and stores
+that reciprocal; it does not create a second edge just to show an incoming link.
+The reciprocal pairs are parent/child, ancestor/descendant, boss/works for,
+mentor/student, member/has member, from/origin, lives in/home to, part of/contains,
+and based in/base of. Family, sibling, lover, ally, enemy and friend are
+symmetric. A custom label stays exactly the same in both directions. An existing
+reverse edge of the same kind and reciprocal type is reused, preserving metadata.
 Tapping a manager row opens an **action dialog**, not a direct jump. Its title
 shows `source → target`; **Open '<target>'** opens the resolved target's sheet
 (also for an incoming row, whose target is the current object).
 
-**Invert** swaps the endpoints for any type combination but keeps the **exact
-relationship label**: `A → B (Father)` becomes `B → A (Father)`, not “Son”.
-An existing reverse edge with the same label is reused instead of duplicated.
-Unresolved targets cannot be opened/inverted. Deleting an object removes links
+Unresolved targets cannot be opened/inverted; their type editor offers custom
+labels rather than guessing the target type. Deleting an object removes links
 resolved to it, not unrelated namesakes or unresolved legacy links.
+
+### Legacy relationship migration
+
+Back up existing databases before upgrading. When a dataset is loaded, imported
+or opened for a series transition, these old keys are converted:
+
+- Resolved character → character: `father`/`mother` → `parent of`;
+  `son`/`daughter` → `child of`; `brother`/`sister` → `sibling of`;
+  `spouse`/`lover` → `lover of`; `servant` → `works for`; `master` → `boss of`;
+  `mentor` → `mentor of`.
+- Character → location: `from_location` → `from`; character → faction:
+  `belongs_to_faction` → `member of`. Location → location `inside_location`
+  and faction → faction `inside_faction` become `part of`.
+- `located` → `part of` for all endpoint types, including unresolved targets.
+  `present_in` stays unchanged as a custom label. Existing `family`, `friend`,
+  `ally` and `enemy` are presets only for applicable endpoint pairs.
+
+Other unmatched or ambiguous legacy values remain custom and unresolved targets
+are never guessed. The old format did not record whether a label was predefined
+or custom: an old custom label identical to a legacy preset can therefore be
+converted as a preset. Newly entered custom labels are marked and remain literal
+even when their text matches a preset. The marker uses an available reserved
+`_charactertracker_relation_v1` field (or a numbered variant) without overwriting
+other metadata. An old user field already containing the exact reserved marker
+value cannot be distinguished from a previously processed marker.
 
 ## Shared series
 

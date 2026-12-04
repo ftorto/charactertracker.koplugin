@@ -75,6 +75,26 @@ local function fake(seed, fault, json)
     return storage{ json = json or codec(), fs = fs }, files, opens, removed
 end
 
+test("relationship migration and custom old keys survive actual save reload and inversion", function()
+    local path = temp()
+    local a, b = entity("a", "A"), entity("b", "B")
+    a.relationships = { { target_id = "b", type = "father", page = 5 } }
+    put(path, codec().encode({ a, b }))
+    local store = storage{ json = codec(), fs = { makePath = function() return true end } }
+    local t = s.fresh(); t.storage = store
+    t.getDataFilePath = function() return path end
+    assert(t:loadData())
+    a, b = t:currentObject("a"), t:currentObject("b")
+    eq(a.relationships[1].type, "parent of"); eq(a.relationships[1].page, 5)
+    t:addRelationship(a, b, "father", nil, true)
+    assert(t:saveData(true)); assert(t:loadData())
+    a, b = t:currentObject("a"), t:currentObject("b")
+    eq(a.relationships[2].type, "father")
+    assert(t:invertRelationship(a, 2)); assert(t:loadData())
+    eq(t:currentObject("b").relationships[1].type, "father")
+    eq(require("relationships").isCustom(t:currentObject("b").relationships[1]), true)
+end)
+
 test("storage load migration save never captures an orphan ID for a legacy object", function()
     local path = temp()
     local a = entity("a", "Source")
