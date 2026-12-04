@@ -38,6 +38,37 @@ local function defaultNormalize(name)
     return (name:gsub("^%s*(.-)%s*$", "%1")):lower()
 end
 
+local function nameSet(name, aliases, normalize)
+    local names = { [normalize(name)] = true }
+    for _, alias in ipairs(aliases or {}) do
+        names[normalize(alias)] = true
+    end
+    return names
+end
+
+-- Keep one spelling per normalized alias, excluding the primary name.
+-- normalize() retains a single empty alias for legacy compatibility; merges
+-- deliberately drop empty names.
+local function uniqueAliases(name, aliases, normalize, allow_empty)
+    local names, result = nameSet(name, nil, normalize), {}
+    for _, alias in ipairs(aliases or {}) do
+        local key = normalize(alias)
+        if (allow_empty or key ~= "") and not names[key] then
+            names[key] = true
+            result[#result + 1] = alias
+        end
+    end
+    return result
+end
+
+local function addUniqueAlias(destination, names, name, normalize)
+    local key = normalize(name)
+    if key ~= "" and not names[key] then
+        destination.aliases[#destination.aliases + 1] = name
+        names[key] = true
+    end
+end
+
 --- Validate a decoded array and return a detached normalized snapshot.
 --- Invalid data returns nil, error; it is never silently replaced or filtered.
 --- Missing legacy collections default to arrays; malformed present ones fail.
@@ -102,15 +133,7 @@ function model.normalize(objects)
         end
         -- Persisted aliases are a set of alternate names: drop repetitions and
         -- the primary name itself, keeping the first spelling of each alias.
-        local aliases, seen = {}, {}
-        local name_key = defaultNormalize(object.name)
-        for _, alias in ipairs(object.aliases) do
-            local key = defaultNormalize(alias)
-            if key ~= name_key and not seen[key] then
-                seen[key] = true
-                aliases[#aliases + 1] = alias
-            end
-        end
+        local aliases = uniqueAliases(object.name, object.aliases, defaultNormalize, true)
         if #aliases ~= #object.aliases then
             object.aliases, changed = aliases, true
         end
@@ -200,17 +223,11 @@ local core_fields = { id = true, name = true, entity_type = true, aliases = true
     notes = true, relationships = true, rating = true, role = true }
 
 local function mergeMetadata(destination, source, normalize)
-    local names = { [normalize(destination.name)] = true }
-    for _, alias in ipairs(destination.aliases) do names[normalize(alias)] = true end
-    local function alias(name)
-        local key = normalize(name)
-        if key ~= "" and not names[key] then
-            destination.aliases[#destination.aliases + 1] = name
-            names[key] = true
-        end
+    local names = nameSet(destination.name, destination.aliases, normalize)
+    addUniqueAlias(destination, names, source.name, normalize)
+    for _, name in ipairs(source.aliases) do
+        addUniqueAlias(destination, names, name, normalize)
     end
-    alias(source.name)
-    for _, name in ipairs(source.aliases) do alias(name) end
     local note_keys = distinctKeys(destination.notes)
     for _, note in ipairs(source.notes) do appendDistinct(destination.notes, note, note_keys) end
     destination.rating = math.max(destination.rating, source.rating)
@@ -426,15 +443,10 @@ function model.merge(objects, survivor_id, absorbed_id, normalize_name)
             end
         end
     end
-    local aliases, names, notes = {}, { [normalize(survivor.name)] = true }, {}
-    for _, alias in ipairs(survivor.aliases) do
-        local key = normalize(alias)
-        if key ~= "" and not names[key] then
-            aliases[#aliases + 1], names[key] = alias, true
-        end
-    end
+    local notes = {}
     for _, note in ipairs(survivor.notes) do appendDistinct(notes, note) end
-    survivor.aliases, survivor.notes = aliases, notes
+    survivor.aliases = uniqueAliases(survivor.name, survivor.aliases, normalize, false)
+    survivor.notes = notes
     mergeMetadata(survivor, absorbed, normalize)
     local merged = {}
     for _, object in ipairs(result) do
@@ -459,11 +471,7 @@ function model.merge(objects, survivor_id, absorbed_id, normalize_name)
         for _, edge in ipairs(object.relationships) do
             local duplicate
             for _, existing in ipairs(edges) do
-                local same_target = edge.target_id and edge.target_id == existing.target_id
-                    or (not edge.target_id and not existing.target_id and edge.target == existing.target
-                        and edge.target_type == existing.target_type)
-                if same_target and edge.type == existing.type
-                    and Relationships.isCustom(edge) == Relationships.isCustom(existing) then
+                if Relationships.sameEdge(edge, existing) then
                     duplicate = existing; break
                 end
             end

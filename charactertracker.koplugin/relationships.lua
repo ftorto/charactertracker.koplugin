@@ -62,6 +62,36 @@ function relationships.inverse(type_key, is_custom)
     return inverses[type_key] or type_key
 end
 
+--- Compare two edge endpoints without resolving legacy names.
+--- Resolved edges are identified by ID; unresolved edges keep their typed name.
+function relationships.sameTarget(a, b)
+    if a.target_id or b.target_id then return a.target_id == b.target_id end
+    return a.target == b.target and a.target_type == b.target_type
+end
+
+--- Two edges are equivalent when endpoint, type and preset/custom state match.
+function relationships.sameEdge(a, b)
+    return a.type == b.type and relationships.sameTarget(a, b)
+        and relationships.isCustom(a) == relationships.isCustom(b)
+end
+
+--- Find an edge from an owner to a target with the given type and custom state.
+function relationships.findEdge(edges, target, type_key, is_custom)
+    for _, edge in ipairs(edges or {}) do
+        local same_target
+        if target.id then
+            same_target = edge.target_id == target.id
+        else
+            same_target = not edge.target_id and edge.target == target.name
+                and edge.target_type == target.entity_type
+        end
+        if same_target and edge.type == type_key
+            and relationships.isCustom(edge) == (is_custom == true) then
+            return edge
+        end
+    end
+end
+
 local character_legacy = {
     father = "parent of", mother = "parent of", son = "child of", daughter = "child of",
     brother = "sibling of", sister = "sibling of", spouse = "lover of", lover = "lover of",

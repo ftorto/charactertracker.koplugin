@@ -1,5 +1,31 @@
 local s = require("support")
 local test, eq, entity = s.test, s.eq, s.entity
+local Relationships = require("relationships")
+
+test("relationship edge helpers compare endpoints types and custom state", function()
+    local edge = { target_id = "b", type = "ally" }
+    Relationships.mark(edge, false)
+    eq(Relationships.sameTarget(edge, { target_id = "b" }), true)
+    eq(Relationships.sameTarget(edge, { target_id = "c" }), false)
+    eq(Relationships.sameTarget({ target = "B", target_type = "character" },
+        { target = "B", target_type = "character" }), true)
+    eq(Relationships.sameTarget({ target = "B", target_type = "character" },
+        { target = "B", target_type = "faction" }), false)
+
+    local same = { target_id = "b", type = "ally" }
+    Relationships.mark(same, false)
+    eq(Relationships.sameEdge(edge, same), true)
+    eq(Relationships.sameEdge(edge, { target_id = "b", type = "enemy" }), false)
+
+    local custom = { target_id = "b", type = "ally" }
+    Relationships.mark(custom, true)
+    eq(Relationships.sameEdge(edge, custom), false)
+
+    local edges = { edge, custom }
+    eq(Relationships.findEdge(edges, { id = "b" }, "ally", false), edge)
+    eq(Relationships.findEdge(edges, { id = "b" }, "ally", true), custom)
+    eq(Relationships.findEdge(edges, { id = "c" }, "ally", false), nil)
+end)
 
 test("relationship migration converts approved legacy values without losing metadata", function()
     local cases = {

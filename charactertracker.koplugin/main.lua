@@ -96,15 +96,35 @@ local function getRelationshipLabel(type_key, is_custom)
     return type_key or _("Unknown")
 end
 
-local ENTITY_TYPES = {
-    { key = "character", label = _("Character") },
-    { key = "location", label = _("Location") },
-    { key = "faction", label = _("Faction") },
+-- Single source for object types, their list labels and relationship ordering.
+-- Array order is the tab order; relationship_order is the detail-list order.
+local ENTITY_CATALOG = {
+    {
+        key = "character", label = _("Character"), plural = _("Characters"),
+        empty = _("No characters tracked yet."), available = _("No characters available."),
+        relationship_order = 2,
+    },
+    {
+        key = "location", label = _("Location"), plural = _("Locations"),
+        empty = _("No locations tracked yet."), available = _("No locations available."),
+        relationship_order = 3,
+    },
+    {
+        key = "faction", label = _("Faction"), plural = _("Factions"),
+        empty = _("No factions tracked yet."), available = _("No factions available."),
+        relationship_order = 1,
+    },
 }
 
 local ENTITY_LABELS = {}
-for _i, entity_type in ipairs(ENTITY_TYPES) do
+local ENTITY_BY_KEY = {}
+local RELATIONSHIP_ORDER = {}
+local NEXT_ENTITY_TYPE = {}
+for index, entity_type in ipairs(ENTITY_CATALOG) do
     ENTITY_LABELS[entity_type.key] = entity_type.label
+    ENTITY_BY_KEY[entity_type.key] = entity_type
+    RELATIONSHIP_ORDER[entity_type.key] = entity_type.relationship_order
+    NEXT_ENTITY_TYPE[entity_type.key] = ENTITY_CATALOG[index % #ENTITY_CATALOG + 1].key
 end
 
 local function getEntityType(entity)
@@ -165,6 +185,82 @@ local function capitalizeFirstLetter(text)
     local first = text:match("^([\1-\127\194-\244][\128-\191]*)")
     if not first then return text end
     return Utf8Proc.uppercase_dumb(first) .. text:sub(#first + 1)
+end
+
+local function notify(text, timeout)
+    UIManager:show(InfoMessage:new{ text = text, timeout = timeout })
+end
+
+local function confirm(opts)
+    UIManager:show(ConfirmBox:new{
+        text = opts.text,
+        ok_text = opts.ok_text,
+        ok_callback = opts.ok_callback,
+        cancel_callback = opts.cancel_callback,
+    })
+end
+
+--- Shared single-field editor: trim, reject empty, then hand the value back.
+local function showInputDialog(opts)
+    local dialog
+    dialog = InputDialog:new{
+        title = opts.title,
+        input = opts.input,
+        input_hint = opts.input_hint,
+        buttons = {
+            {
+                {
+                    text = _("Cancel"),
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = opts.action_label or _("Save"),
+                    is_enter_default = true,
+                    callback = function()
+                        local text = trim(dialog:getInputText())
+                        UIManager:close(dialog)
+                        if text == "" then
+                            if opts.empty_message then notify(opts.empty_message) end
+                            return
+                        end
+                        opts.on_submit(text)
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+    return dialog
+end
+
+--- Shared ButtonDialog shell. `build_buttons` receives a close function so
+--- callbacks do not each need to know the dialog variable.
+local function showButtonDialog(title, build_buttons, on_close)
+    local dialog
+    local closed = false
+    local function close()
+        if closed then return end
+        closed = true
+        UIManager:close(dialog)
+        if on_close then on_close() end
+    end
+    dialog = ButtonDialog:new{
+        title = title,
+        buttons = build_buttons(close),
+        tap_close_callback = function()
+            dialog = nil
+            if not closed then
+                closed = true
+                if on_close then on_close() end
+            end
+        end,
+    }
+    UIManager:show(dialog)
+    return dialog
 end
 
 -- Delay (seconds) before an edit is written to disk.
@@ -900,15 +996,47 @@ function CharacterTracker:prepareIdentityChange(object, change)
     return ok, err
 end
 
+--- Apply a preflighted identity edit to the live object and refresh indexes.
+function CharacterTracker:applyIdentityChange(object, change, options)
+    if not self:prepareIdentityChange(object, change) then return false end
+    change(object, self.characters, self:getCharacterIndex(object))
+    normalized_name_cache[object] = nil
+    self.characters_sorted = false
+    self._positions = nil
+    self:markDirty((options and options.dirty) or "all")
+    if options and options.message then
+        UIManager:show(InfoMessage:new{ text = options.message, timeout = options.timeout })
+    end
+    if options and options.on_done then options.on_done() end
+    return true
+end
+
+--- Preflight a graph-level change. Shallow copies preserve edge pinning done by
+--- preflight; deep copies isolate changes that must not touch live edges.
+function CharacterTracker:prepareGraphChange(change, deep, quiet)
+    local proposed
+    if deep then
+        proposed = Model.copy(self.characters)
+    else
+        proposed = {}
+        for index, object in ipairs(self.characters) do proposed[index] = object end
+    end
+    change(proposed)
+    local ok, err = self:preflightIdentityChange(proposed)
+    if not ok and not quiet then
+        UIManager:show(InfoMessage:new{ text = tostring(err) })
+    end
+    return ok, err
+end
+
 function CharacterTracker:cycleEntityType(object, on_done)
     if not self:canMutate() then return nil, self._load_error end
     local object_index = self:getCharacterIndex(object)
     if not object_index then return nil, "Cannot change a stale object" end
-    local next_type = { character = "location", location = "faction", faction = "character" }
-    local new_type = next_type[getEntityType(object)] or "location"
-    local proposed = Model.copy(self.characters)
-    proposed[object_index].entity_type = new_type
-    local ok, preflight_err = self:preflightIdentityChange(proposed)
+    local new_type = NEXT_ENTITY_TYPE[getEntityType(object)] or "location"
+    local ok, preflight_err = self:prepareGraphChange(function(proposed)
+        proposed[object_index].entity_type = new_type
+    end, true, true)
     if not ok then return nil, preflight_err end
     object.entity_type = new_type
     self.character_list_cache = nil
@@ -991,14 +1119,10 @@ function CharacterTracker:addEntity(name, note, entity_type, callback)
         table.insert(character.notes, capitalizeFirstLetter(note_text))
     end
 
-    local proposed = {}
-    for i, existing in ipairs(self.characters) do proposed[i] = existing end
-    proposed[#proposed + 1] = character
-    local ok, err = self:preflightIdentityChange(proposed)
-    if not ok then
-        UIManager:show(InfoMessage:new{ text = tostring(err) })
-        return nil, err
-    end
+    local ok, err = self:prepareGraphChange(function(proposed)
+        proposed[#proposed + 1] = character
+    end)
+    if not ok then return nil, err end
 
     self.characters[#self.characters + 1] = character
     self.characters_sorted = false
@@ -1072,40 +1196,45 @@ function CharacterTracker:showAddEntityDialog(entity_type, preselected_name, cal
     dialog:onShowKeyboard()
 end
 
-function CharacterTracker:showNotesManager(character, on_close)
+--- Common object-bound list: reacquire the object by ID and close on dataset
+--- changes. build_items receives the current object and the menu handle.
+function CharacterTracker:showObjectMenu(character, title, build_items, on_close, require_edit)
+    if require_edit and not self:canEditObject(character) then return end
     if not self:getCharacterIndex(character) then return end
     local object_id = character.id
     local handle
-    local function buildItems()
-        character = self:currentObject(object_id)
-        if not character then if handle then handle.close() end; return {} end
+    handle = self:showMenu(function()
+        local current = self:currentObject(object_id)
+        return T(title, current and current.name or "")
+    end, function()
+        local current = self:currentObject(object_id)
+        if not current then if handle then handle.close() end; return {} end
+        return build_items(current, handle)
+    end, on_close, true)
+    return handle
+end
+
+function CharacterTracker:showNotesManager(character, on_close)
+    return self:showObjectMenu(character, _("Notes - %1"), function(current)
         local items = {}
-        local selected = self:itemSelection(character, "notes")
-        for i, note in ipairs(character.notes or {}) do
-            local note_text = getNoteText(note)
+        local selected = self:itemSelection(current, "notes")
+        for index, note in ipairs(current.notes or {}) do
             items[#items + 1] = {
-                text = note_text,
+                text = getNoteText(note),
                 callback = function()
                     if not selected() then return end
-                    self:showNoteActionsDialog(character, i)
+                    self:showNoteActionsDialog(current, index)
                 end,
             }
         end
-
         items[#items + 1] = {
             text = _("+ Add note"),
             callback = function()
-                self:showAddNoteDialog(character)
+                self:showAddNoteDialog(current)
             end,
         }
         return items
-    end
-
-    handle = self:showMenu(function()
-        local current = self:currentObject(object_id)
-        return T(_("Notes - %1"), current and current.name or "")
-    end, buildItems, on_close, true)
-    return handle
+    end, on_close)
 end
 
 function CharacterTracker:showNoteActionsDialog(character, note_index, on_done)
@@ -1115,15 +1244,13 @@ function CharacterTracker:showNoteActionsDialog(character, note_index, on_done)
     if not note then return end
     local note_text = getNoteText(note)
 
-    local dialog
-    dialog = ButtonDialog:new{
-        title = note_text,
-        buttons = {
+    return showButtonDialog(note_text, function(close)
+        return {
             {
                 {
                     text = _("Edit"),
                     callback = function()
-                        UIManager:close(dialog)
+                        close()
                         if not selected() then return end
                         self:showEditNoteDialog(character, note_index, on_done)
                     end,
@@ -1131,7 +1258,7 @@ function CharacterTracker:showNoteActionsDialog(character, note_index, on_done)
                 {
                     text = _("Delete"),
                     callback = function()
-                        UIManager:close(dialog)
+                        close()
                         if not selected() then return end
                         self:confirmDeleteNote(character, note_index, on_done)
                     end,
@@ -1141,106 +1268,50 @@ function CharacterTracker:showNoteActionsDialog(character, note_index, on_done)
                 {
                     text = _("Cancel"),
                     id = "close",
-                    callback = function()
-                        UIManager:close(dialog)
-                    end,
+                    callback = close,
                 },
             },
-        },
-        tap_close_callback = function() dialog = nil end,
-    }
-    UIManager:show(dialog)
+        }
+    end)
 end
 
 function CharacterTracker:showAddNoteDialog(character, on_done)
     if not self:getCharacterIndex(character) then return end
-    local dialog
-    dialog = InputDialog:new{
+    showInputDialog{
         title = T(_("Add note to '%1'"), character.name),
         input_hint = _("Write your note here..."),
-        buttons = {
-            {
-                {
-                    text = _("Cancel"),
-                    id = "close",
-                    callback = function()
-                        UIManager:close(dialog)
-                    end,
-                },
-                {
-                    text = _("Save"),
-                    is_enter_default = true,
-                    callback = function()
-                        local text = dialog:getInputText():match("^%s*(.-)%s*$")
-                        UIManager:close(dialog)
-                        if text == "" then return end
-
-                        if not self:canEditObject(character) then return end
-                        text = capitalizeFirstLetter(text)
-                        character.notes = character.notes or {}
-                        character.notes[#character.notes + 1] = text
-                        self:markDirty()
-                        UIManager:show(InfoMessage:new{
-                            text = _("Note added."),
-                            timeout = 1,
-                        })
-                        if on_done then on_done() end
-                    end,
-                },
-            },
-        },
+        on_submit = function(text)
+            if not self:canEditObject(character) then return end
+            text = capitalizeFirstLetter(text)
+            character.notes = character.notes or {}
+            character.notes[#character.notes + 1] = text
+            self:markDirty()
+            notify(_("Note added."), 1)
+            if on_done then on_done() end
+        end,
     }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
 end
 
 function CharacterTracker:showEditNoteDialog(character, note_index, on_done)
     if not self:getCharacterIndex(character) then return end
     local selected = self:itemSelection(character, "notes", note_index)
     if not (character.notes and character.notes[note_index]) then return end
-    local old_text = getNoteText(character.notes[note_index])
-
-    local dialog
-    dialog = InputDialog:new{
+    showInputDialog{
         title = _("Edit note"),
-        input = old_text,
-        buttons = {
-            {
-                {
-                    text = _("Cancel"),
-                    id = "close",
-                    callback = function()
-                        UIManager:close(dialog)
-                    end,
-                },
-                {
-                    text = _("Save"),
-                    is_enter_default = true,
-                    callback = function()
-                        local text = dialog:getInputText():match("^%s*(.-)%s*$")
-                        UIManager:close(dialog)
-                        if text == "" then return end
-
-                        if not self:canEditObject(character) or not selected() then return end
-                        text = capitalizeFirstLetter(text)
-                        if type(character.notes[note_index]) == "table" then
-                            character.notes[note_index].text = text
-                        else
-                            character.notes[note_index] = text
-                        end
-                        self:markDirty()
-                        UIManager:show(InfoMessage:new{
-                            text = _("Note updated."),
-                            timeout = 1,
-                        })
-                        if on_done then on_done() end
-                    end,
-                },
-            },
-        },
+        input = getNoteText(character.notes[note_index]),
+        on_submit = function(text)
+            if not self:canEditObject(character) or not selected() then return end
+            text = capitalizeFirstLetter(text)
+            if type(character.notes[note_index]) == "table" then
+                character.notes[note_index].text = text
+            else
+                character.notes[note_index] = text
+            end
+            self:markDirty()
+            notify(_("Note updated."), 1)
+            if on_done then on_done() end
+        end,
     }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
 end
 
 function CharacterTracker:confirmDeleteNote(character, note_index, on_done)
@@ -1249,59 +1320,41 @@ function CharacterTracker:confirmDeleteNote(character, note_index, on_done)
     if not (character.notes and character.notes[note_index]) then return end
     local note_text = getNoteText(character.notes[note_index])
 
-    UIManager:show(ConfirmBox:new{
+    confirm{
         text = T(_("Delete note?\n\n\"%1\""), note_text),
         ok_text = _("Delete"),
         ok_callback = function()
             if not self:canEditObject(character) or not selected() then return end
             table.remove(character.notes, note_index)
             self:markDirty()
-            UIManager:show(InfoMessage:new{
-                text = _("Note deleted."),
-                timeout = 1,
-            })
+            notify(_("Note deleted."), 1)
             if on_done then on_done() end
         end,
-    })
+    }
 end
 
 function CharacterTracker:showAliasManager(character, on_close)
-    if not self:canEditObject(character) then return end
-    local object_id = character.id
-    if not character.aliases then
-        character.aliases = {}
-    end
-
-    local handle
-    local function buildItems()
-        character = self:currentObject(object_id)
-        if not character then if handle then handle.close() end; return {} end
+    if character.aliases == nil then character.aliases = {} end
+    return self:showObjectMenu(character, _("Aliases - %1"), function(current)
         local items = {}
-        local selected = self:itemSelection(character, "aliases")
-        for i, alias in ipairs(character.aliases) do
+        local selected = self:itemSelection(current, "aliases")
+        for index, alias in ipairs(current.aliases) do
             items[#items + 1] = {
                 text = alias,
                 callback = function()
                     if not selected() then return end
-                    self:showAliasActionsDialog(character, i)
+                    self:showAliasActionsDialog(current, index)
                 end,
             }
         end
-
         items[#items + 1] = {
             text = _("+ Add alias"),
             callback = function()
-                self:showAddAliasDialog(character)
+                self:showAddAliasDialog(current)
             end,
         }
         return items
-    end
-
-    handle = self:showMenu(function()
-        local current = self:currentObject(object_id)
-        return T(_("Aliases - %1"), current and current.name or "")
-    end, buildItems, on_close, true)
-    return handle
+    end, on_close, true)
 end
 
 function CharacterTracker:showAliasActionsDialog(character, alias_index, on_done)
@@ -1310,15 +1363,13 @@ function CharacterTracker:showAliasActionsDialog(character, alias_index, on_done
     local alias = character.aliases[alias_index]
     if not alias then return end
 
-    local dialog
-    dialog = ButtonDialog:new{
-        title = alias,
-        buttons = {
+    return showButtonDialog(alias, function(close)
+        return {
             {
                 {
                     text = _("Edit"),
                     callback = function()
-                        UIManager:close(dialog)
+                        close()
                         if not selected() then return end
                         self:showEditAliasDialog(character, alias_index, on_done)
                     end,
@@ -1326,7 +1377,7 @@ function CharacterTracker:showAliasActionsDialog(character, alias_index, on_done
                 {
                     text = _("Delete"),
                     callback = function()
-                        UIManager:close(dialog)
+                        close()
                         if not selected() then return end
                         self:confirmDeleteAlias(character, alias_index, on_done)
                     end,
@@ -1336,15 +1387,11 @@ function CharacterTracker:showAliasActionsDialog(character, alias_index, on_done
                 {
                     text = _("Cancel"),
                     id = "close",
-                    callback = function()
-                        UIManager:close(dialog)
-                    end,
+                    callback = close,
                 },
             },
-        },
-        tap_close_callback = function() dialog = nil end,
-    }
-    UIManager:show(dialog)
+        }
+    end)
 end
 
 --- Check if an alias is already used by another character
@@ -1356,149 +1403,84 @@ function CharacterTracker:isAliasOrNameTaken(text, exclude_character)
     return nil
 end
 
+--- Validate an alias edit against the primary name, other objects and the same
+--- object. Editing an alias without changing its normalized spelling keeps the
+--- legacy behaviour of accepting case/spacing-only changes.
+function CharacterTracker:validateAlias(character, alias, alias_index, old_alias)
+    local alias_key = normalizeName(alias)
+    if alias_key == cachedNameKey(character) then
+        return _("Alias cannot be the object's name.")
+    end
+    if old_alias and alias_key == normalizeName(old_alias) then return nil end
+    local taken_by = self:isAliasOrNameTaken(alias, character)
+    if taken_by then
+        return T(_("'%1' is already used by '%2'."), alias, taken_by)
+    end
+    for index, existing in ipairs(character.aliases or {}) do
+        if index ~= alias_index and normalizeName(existing) == alias_key then
+            return T(_("Alias '%1' already exists."), alias)
+        end
+    end
+end
+
+--- Validate a primary-name edit against other objects and this object's aliases.
+function CharacterTracker:validatePrimaryName(character, name)
+    local taken_by = self:isAliasOrNameTaken(name, character)
+    if taken_by then
+        return T(_("'%1' is already used by '%2'."), name, taken_by)
+    end
+    local name_key = normalizeName(name)
+    for _, alias in ipairs(character.aliases or {}) do
+        if normalizeName(alias) == name_key then
+            return T(_("'%1' is already used by '%2'."), name, character.name)
+        end
+    end
+end
+
 function CharacterTracker:showAddAliasDialog(character, on_done)
     if not self:getCharacterIndex(character) then return end
-    local dialog
-    dialog = InputDialog:new{
+    showInputDialog{
         title = T(_("Add alias for '%1'"), character.name),
         input_hint = _("Alias (nickname, title, etc.)"),
-        buttons = {
-            {
-                {
-                    text = _("Cancel"),
-                    id = "close",
-                    callback = function()
-                        UIManager:close(dialog)
-                    end,
-                },
-                {
-                    text = _("Add"),
-                    is_enter_default = true,
-                    callback = function()
-                        local alias = dialog:getInputText():match("^%s*(.-)%s*$")
-                        UIManager:close(dialog)
-                        if alias == "" then return end
-                        if not self:canEditObject(character) then return end
-
-                        local alias_key = normalizeName(alias)
-                        if alias_key == cachedNameKey(character) then
-                            UIManager:show(InfoMessage:new{
-                                text = _("Alias cannot be the object's name."),
-                            })
-                            return
-                        end
-
-                        -- Check for duplicates
-                        local taken_by = self:isAliasOrNameTaken(alias, character)
-                        if taken_by then
-                            UIManager:show(InfoMessage:new{
-                                text = T(_("'%1' is already used by '%2'."), alias, taken_by),
-                            })
-                            return
-                        end
-
-                        -- Check if same alias already exists on this character
-                        if character.aliases then
-                            for _i, existing in ipairs(character.aliases) do
-                                if normalizeName(existing) == alias_key then
-                                    UIManager:show(InfoMessage:new{
-                                        text = T(_("Alias '%1' already exists."), alias),
-                                    })
-                                    return
-                                end
-                            end
-                        end
-
-                        if not self:prepareIdentityChange(character, function(candidate)
-                            candidate.aliases[#candidate.aliases + 1] = alias
-                        end) then return end
-                        character.aliases = character.aliases or {}
-                        character.aliases[#character.aliases + 1] = alias
-                        self:markDirty("names")
-                        UIManager:show(InfoMessage:new{
-                            text = T(_("Alias '%1' added."), alias),
-                            timeout = 1,
-                        })
-                        if on_done then on_done() end
-                    end,
-                },
-            },
-        },
+        action_label = _("Add"),
+        on_submit = function(alias)
+            if not self:canEditObject(character) then return end
+            local err = self:validateAlias(character, alias)
+            if err then notify(err); return end
+            character.aliases = character.aliases or {}
+            self:applyIdentityChange(character, function(candidate)
+                candidate.aliases[#candidate.aliases + 1] = alias
+            end, {
+                dirty = "names",
+                message = T(_("Alias '%1' added."), alias),
+                timeout = 1,
+                on_done = on_done,
+            })
+        end,
     }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
 end
 
 function CharacterTracker:showEditAliasDialog(character, alias_index, on_done)
     if not self:getCharacterIndex(character) then return end
     local selected = self:itemSelection(character, "aliases", alias_index)
     local old_alias = character.aliases[alias_index]
-    local dialog
-    dialog = InputDialog:new{
+    showInputDialog{
         title = _("Edit alias"),
         input = old_alias,
-        buttons = {
-            {
-                {
-                    text = _("Cancel"),
-                    id = "close",
-                    callback = function()
-                        UIManager:close(dialog)
-                    end,
-                },
-                {
-                    text = _("Save"),
-                    is_enter_default = true,
-                    callback = function()
-                        local alias = dialog:getInputText():match("^%s*(.-)%s*$")
-                        UIManager:close(dialog)
-                        if alias == "" then return end
-                        if not self:canEditObject(character) or not selected() then return end
-
-                        local alias_key = normalizeName(alias)
-                        -- Check for duplicates (exclude current value)
-                        if alias_key == cachedNameKey(character) then
-                            UIManager:show(InfoMessage:new{
-                                text = _("Alias cannot be the object's name."),
-                            })
-                            return
-                        end
-                        if alias_key ~= normalizeName(old_alias) then
-                            local taken_by = self:isAliasOrNameTaken(alias, character)
-                            if taken_by then
-                                UIManager:show(InfoMessage:new{
-                                    text = T(_("'%1' is already used by '%2'."), alias, taken_by),
-                                })
-                                return
-                            end
-                            -- Check within same character
-                            for i, existing in ipairs(character.aliases) do
-                                if i ~= alias_index and normalizeName(existing) == alias_key then
-                                    UIManager:show(InfoMessage:new{
-                                        text = T(_("Alias '%1' already exists."), alias),
-                                    })
-                                    return
-                                end
-                            end
-                        end
-
-                        if not self:prepareIdentityChange(character, function(candidate)
-                            candidate.aliases[alias_index] = alias
-                        end) then return end
-                        character.aliases[alias_index] = alias
-                        self:markDirty("names")
-                        UIManager:show(InfoMessage:new{
-                            text = T(_("Alias updated to '%1'."), alias),
-                            timeout = 1,
-                        })
-                        if on_done then on_done() end
-                    end,
-                },
-            },
-        },
+        on_submit = function(alias)
+            if not self:canEditObject(character) or not selected() then return end
+            local err = self:validateAlias(character, alias, alias_index, old_alias)
+            if err then notify(err); return end
+            self:applyIdentityChange(character, function(candidate)
+                candidate.aliases[alias_index] = alias
+            end, {
+                dirty = "names",
+                message = T(_("Alias updated to '%1'."), alias),
+                timeout = 1,
+                on_done = on_done,
+            })
+        end,
     }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
 end
 
 function CharacterTracker:confirmDeleteAlias(character, alias_index, on_done)
@@ -1506,106 +1488,106 @@ function CharacterTracker:confirmDeleteAlias(character, alias_index, on_done)
     local selected = self:itemSelection(character, "aliases", alias_index)
     local alias = character.aliases[alias_index]
     if not alias then return end
-    UIManager:show(ConfirmBox:new{
+    confirm{
         text = T(_("Delete alias '%1'?"), alias),
         ok_text = _("Delete"),
         ok_callback = function()
             if not self:canEditObject(character) or not selected() then return end
-            if not self:prepareIdentityChange(character, function(candidate)
+            self:applyIdentityChange(character, function(candidate)
                 table.remove(candidate.aliases, alias_index)
-            end) then return end
-            table.remove(character.aliases, alias_index)
-            self:markDirty("names")
-            UIManager:show(InfoMessage:new{
-                text = T(_("Alias '%1' deleted."), alias),
+            end, {
+                dirty = "names",
+                message = T(_("Alias '%1' deleted."), alias),
                 timeout = 1,
+                on_done = on_done,
             })
-            if on_done then on_done() end
         end,
-    })
+    }
 end
 
 -- ============================================================
 -- RELATIONSHIPS
 -- ============================================================
 
-function CharacterTracker:showRelationshipManager(character, on_close)
-    if not self:canEditObject(character) then return end
-    local object_id = character.id
-    if not character.relationships then
-        character.relationships = {}
+--- Build relationship rows for both the manager and the detail sheet. The
+--- formatter decides presentation; traversal, resolution and ordering stay here.
+function CharacterTracker:relationshipRows(character, format)
+    self:ensureIndexes()
+    local rows = {}
+    for _, rel in ipairs(character.relationships or {}) do
+        local target = self:resolveRelationshipTarget(rel)
+        local name = self:getRelationshipTargetName(rel)
+        local row = {
+            order = target and RELATIONSHIP_ORDER[getEntityType(target)] or 4,
+            name = normalizeName(name),
+            incoming = false,
+            rel = rel,
+            owner = character,
+            edge = rel,
+            target = target,
+            display_name = name,
+            label = getRelationshipLabel(rel.type, Relationships.isCustom(rel)),
+            nature = target and getEntityLabel(target) or nil,
+        }
+        row.text = format(row)
+        rows[#rows + 1] = row
     end
+    for _, rel in ipairs(self:getIncomingRelationships(character)) do
+        local source = self.character_by_id[rel.source_id]
+        local name = self:getRelationshipSourceName(rel)
+        local row = {
+            order = source and RELATIONSHIP_ORDER[getEntityType(source)] or 4,
+            name = normalizeName(name),
+            incoming = true,
+            rel = rel,
+            owner = source,
+            edge = source and source.relationships[rel.relationship_index],
+            target = source,
+            display_name = name,
+            label = getRelationshipLabel(Relationships.inverse(rel.type, rel.is_custom), rel.is_custom),
+            nature = source and getEntityLabel(source) or nil,
+        }
+        row.text = format(row)
+        rows[#rows + 1] = row
+    end
+    table.sort(rows, function(a, b)
+        if a.order ~= b.order then return a.order < b.order end
+        if a.name ~= b.name then return a.name < b.name end
+        return a.text < b.text
+    end)
+    return rows
+end
 
-    local handle
-    local function buildItems()
-        character = self:currentObject(object_id)
-        if not character then if handle then handle.close() end; return {} end
+function CharacterTracker:showRelationshipManager(character, on_close)
+    if character.relationships == nil then character.relationships = {} end
+    return self:showObjectMenu(character, _("Relationships - %1"), function(current)
         local items = {}
-        local relationship_order = { faction = 1, character = 2, location = 3 }
-        local relationship_items = {}
-        for _i, rel in ipairs(character.relationships) do
-            local label = getRelationshipLabel(rel.type, Relationships.isCustom(rel))
-            local target_name = self:getRelationshipTargetName(rel)
-            local display = "→ " .. target_name .. " (" .. label .. ")"
-            local target = self:resolveRelationshipTarget(rel)
-            local source, edge = character, rel
-            relationship_items[#relationship_items + 1] = {
-                order = target and relationship_order[getEntityType(target)] or 4,
-                name = normalizeName(target_name),
-                item = {
-                    text = display,
-                    mandatory = target and getEntityLabel(target),
-                    callback = function()
-                        local index = self:relationshipIndex(source, edge)
-                        if index then self:showRelationshipActionsDialog(source, index) end
-                    end,
-                },
-            }
-        end
-
-        for _i, rel in ipairs(self:getIncomingRelationships(character)) do
-            local label = getRelationshipLabel(Relationships.inverse(rel.type, rel.is_custom), rel.is_custom)
-            local source_name = self:getRelationshipSourceName(rel)
-            local display = "← " .. source_name .. " (" .. label .. ")"
-            local source = self.character_by_id[rel.source_id]
-            local edge = source and source.relationships[rel.relationship_index]
-            relationship_items[#relationship_items + 1] = {
-                order = source and relationship_order[getEntityType(source)] or 4,
-                name = normalizeName(source_name),
-                item = {
-                    text = display,
-                    mandatory = source and getEntityLabel(source),
-                    callback = function()
-                        local index = source and self:relationshipIndex(source, edge)
-                        if index then self:showRelationshipActionsDialog(source, index, nil, character) end
-                    end,
-                },
-            }
-        end
-
-        table.sort(relationship_items, function(a, b)
-            if a.order ~= b.order then return a.order < b.order end
-            if a.name ~= b.name then return a.name < b.name end
-            return a.item.text < b.item.text
+        local rows = self:relationshipRows(current, function(row)
+            return (row.incoming and "← " or "→ ") .. row.display_name .. " (" .. row.label .. ")"
         end)
-        for _i, row in ipairs(relationship_items) do
-            items[#items + 1] = row.item
+        for _, row in ipairs(rows) do
+            local row_data = row
+            items[#items + 1] = {
+                text = row_data.text,
+                mandatory = row_data.nature,
+                callback = function()
+                    local index = row_data.owner
+                        and self:relationshipIndex(row_data.owner, row_data.edge)
+                    if index then
+                        self:showRelationshipActionsDialog(row_data.owner, index, nil,
+                            row_data.incoming and current or nil)
+                    end
+                end,
+            }
         end
-
         items[#items + 1] = {
             text = _("+ Add relationship"),
             callback = function()
-                self:showAddRelationshipPicker(character)
+                self:showAddRelationshipPicker(current)
             end,
         }
         return items
-    end
-
-    handle = self:showMenu(function()
-        local current = self:currentObject(object_id)
-        return T(_("Relationships - %1"), current and current.name or "")
-    end, buildItems, on_close, true)
-    return handle
+    end, on_close, true)
 end
 
 function CharacterTracker:showRelationshipActionsDialog(character, rel_index, on_done, viewed_object)
@@ -1620,210 +1602,190 @@ function CharacterTracker:showRelationshipActionsDialog(character, rel_index, on
     -- Navigation uses the opposite endpoint; edits still use the stored source.
     local open_target = viewed_object == target and character or target
 
-    local dialog
-    local buttons = {}
-    if target then
+    return showButtonDialog(T(_("%1 → %2 (%3)"), character.name, target_name, label), function(close)
+        local buttons = {}
+        if target then
+            buttons[#buttons + 1] = {
+                {
+                    text = T(_("Open '%1'"), open_target.name),
+                    callback = function()
+                        close()
+                        self:showCharacterDetail(open_target)
+                    end,
+                },
+            }
+            buttons[#buttons + 1] = {
+                {
+                    text = _("Invert"),
+                    callback = function()
+                        close()
+                        local index = self:relationshipIndex(character, rel)
+                        if index then self:invertRelationship(character, index, on_done) end
+                    end,
+                },
+            }
+        end
         buttons[#buttons + 1] = {
             {
-                text = T(_("Open '%1'"), open_target.name),
+                text = _("Change type"),
                 callback = function()
-                    UIManager:close(dialog)
-                    self:showCharacterDetail(open_target)
-                end,
-            },
-        }
-        buttons[#buttons + 1] = {
-            {
-                text = _("Invert"),
-                callback = function()
-                    UIManager:close(dialog)
-                    local index = self:relationshipIndex(character, rel)
-                    if index then self:invertRelationship(character, index, on_done) end
-                end,
-            },
-        }
-    end
-    buttons[#buttons + 1] = {
-        {
-            text = _("Change type"),
-            callback = function()
-                UIManager:close(dialog)
-                if not self:canEditObject(character) or not self:relationshipIndex(character, rel) then return end
-                self:showRelationshipTypePicker(character, target or { name = target_name }, nil, function(rel_type, is_custom)
+                    close()
                     if not self:canEditObject(character) or not self:relationshipIndex(character, rel) then return end
-                    if rel.type == rel_type and Relationships.isCustom(rel) == is_custom then return end
-                    self:ensureIndexes()
-                    local resolved = self:resolveRelationshipTarget(rel)
-                    for _i, other in ipairs(character.relationships) do
-                        if other ~= rel and other.type == rel_type and Relationships.isCustom(other) == is_custom then
-                            local same_id = rel.target_id and other.target_id == rel.target_id
-                            local same_resolved = resolved and self:resolveRelationshipTarget(other) == resolved
-                            local same_legacy = rel.target and not rel.target_id and not other.target_id
-                                and rel.target == other.target and rel.target_type == other.target_type
-                            if same_id or same_resolved or same_legacy then
-                                UIManager:show(InfoMessage:new{ text = _("Relationship already exists.") })
-                                return
+                    self:showRelationshipTypePicker(character, target or { name = target_name }, nil, function(rel_type, is_custom)
+                        if not self:canEditObject(character) or not self:relationshipIndex(character, rel) then return end
+                        if rel.type == rel_type and Relationships.isCustom(rel) == is_custom then return end
+                        self:ensureIndexes()
+                        local resolved = self:resolveRelationshipTarget(rel)
+                        for _i, other in ipairs(character.relationships) do
+                            if other ~= rel and other.type == rel_type and Relationships.isCustom(other) == is_custom then
+                                local same_id = rel.target_id and other.target_id == rel.target_id
+                                local same_resolved = resolved and self:resolveRelationshipTarget(other) == resolved
+                                local same_legacy = rel.target and not rel.target_id and not other.target_id
+                                    and rel.target == other.target and rel.target_type == other.target_type
+                                if same_id or same_resolved or same_legacy then
+                                    notify(_("Relationship already exists."))
+                                    return
+                                end
                             end
                         end
-                    end
-                    Relationships.mark(rel, is_custom)
-                    rel.type = rel_type
-                    self:markDirty("rels")
-                    if on_done then on_done() end
-                end)
-            end,
-        },
-    }
-    buttons[#buttons + 1] = {
-        {
-            text = _("Delete"),
-            callback = function()
-                UIManager:close(dialog)
-                local index = self:relationshipIndex(character, rel)
-                if index then self:confirmDeleteRelationship(character, index, on_done) end
-            end,
-        },
-        {
-            text = _("Cancel"),
-            id = "close",
-            callback = function()
-                UIManager:close(dialog)
-            end,
-        },
-    }
-
-    dialog = ButtonDialog:new{
-        title = T(_("%1 → %2 (%3)"), character.name, target_name, label),
-        buttons = buttons,
-        tap_close_callback = function() dialog = nil end,
-    }
-    UIManager:show(dialog)
+                        Relationships.mark(rel, is_custom)
+                        rel.type = rel_type
+                        self:markDirty("rels")
+                        if on_done then on_done() end
+                    end)
+                end,
+            },
+        }
+        buttons[#buttons + 1] = {
+            {
+                text = _("Delete"),
+                callback = function()
+                    close()
+                    local index = self:relationshipIndex(character, rel)
+                    if index then self:confirmDeleteRelationship(character, index, on_done) end
+                end,
+            },
+            {
+                text = _("Cancel"),
+                id = "close",
+                callback = close,
+            },
+        }
+        return buttons
+    end)
 end
 
---- Step 1: pick a compatible target object
-function CharacterTracker:showAddRelationshipPicker(character, on_done)
-    if not self:canEditObject(character) then return end
-    local object_id = character.id
+--- Show a tabbed object picker. `opts.current` reacquires the owning object
+--- after a dataset switch; `opts.filter` and `opts.on_pick` receive it.
+function CharacterTracker:showObjectPicker(opts)
     local handle
-    handle = self:showTypedObjectMenu(function()
-        local current = self:currentObject(object_id)
-        return T(_("Add link from '%1' to…"), current and current.name or "")
-    end, function()
-        character = self:currentObject(object_id)
-        if not character then if handle then handle.close() end; return {} end
-        self:sortCharacters()
-        local others = {}
-        for _i, char in ipairs(self.characters) do
-            if char ~= character then
-                others[#others + 1] = char
-            end
+    handle = self:showTypedObjectMenu(opts.title, function()
+        local current = opts.current and opts.current() or nil
+        if opts.current and not current then
+            if handle then handle.close() end
+            return {}
         end
-
+        self:sortCharacters()
         local items = {}
-        for _i, char in ipairs(others) do
-            local source, target = character, char
-            items[#items + 1] = {
-                text = target.name,
-                character = target,
-                callback = function()
-                    if not self:canEditObject(source) or not self:getCharacterIndex(target) then return end
-                    handle.close()
-                    self:showRelationshipTypePicker(source, target, on_done)
-                end,
-            }
+        for _i, object in ipairs(self.characters) do
+            if opts.filter(object, current) then
+                items[#items + 1] = {
+                    text = opts.text and opts.text(object, current) or object.name,
+                    mandatory = opts.mandatory and opts.mandatory(object, current) or nil,
+                    character = object,
+                    callback = function()
+                        if opts.validate and not opts.validate(object, current) then return end
+                        if not self:getCharacterIndex(object) then return end
+                        handle.close()
+                        opts.on_pick(object, current)
+                    end,
+                }
+            end
         end
         return items
     end, true, true)
     return handle
 end
 
---- Step 2: pick the relationship type
-function CharacterTracker:showRelationshipTypePicker(character, target, on_done, on_select)
-    local buttons = {}
-    local row = {}
-
-    local types = target.id and Relationships.presets(getEntityType(character), getEntityType(target)) or {}
-    for _i, key in ipairs(types) do
-        local relationship_key = key
-        table.insert(row, {
-            text = getRelationshipLabel(key),
-            callback = function()
-                UIManager:close(self._rel_type_picker)
-                self._rel_type_picker = nil
-                if on_select then on_select(relationship_key, false)
-                else self:addRelationship(character, target, relationship_key, on_done, false) end
-            end,
-        })
-        if #row >= 3 then
-            table.insert(buttons, row)
-            row = {}
-        end
-    end
-    if #row > 0 then
-        table.insert(buttons, row)
-    end
-
-    -- Custom type button
-    table.insert(buttons, {
-        {
-            text = _("Custom…"),
-            callback = function()
-                UIManager:close(self._rel_type_picker)
-                self._rel_type_picker = nil
-                self:showCustomRelationshipDialog(character, target, on_done, on_select)
-            end,
-        },
-    })
-
-    table.insert(buttons, {
-        {
-            text = _("Cancel"),
-            id = "close",
-            callback = function()
-                UIManager:close(self._rel_type_picker)
-                self._rel_type_picker = nil
-            end,
-        },
-    })
-
-    self._rel_type_picker = ButtonDialog:new{
-        title = T(_("'%1' is ___ of '%2'"), character.name, target.name),
-        buttons = buttons,
-        tap_close_callback = function() self._rel_type_picker = nil end,
+--- Step 1: pick a compatible target object
+function CharacterTracker:showAddRelationshipPicker(character, on_done)
+    if not self:canEditObject(character) then return end
+    local object_id = character.id
+    return self:showObjectPicker{
+        title = function()
+            local current = self:currentObject(object_id)
+            return T(_("Add link from '%1' to…"), current and current.name or "")
+        end,
+        current = function() return self:currentObject(object_id) end,
+        filter = function(object, current) return object ~= current end,
+        validate = function(_object, current) return self:canEditObject(current) end,
+        on_pick = function(target, current)
+            self:showRelationshipTypePicker(current, target, on_done)
+        end,
     }
-    UIManager:show(self._rel_type_picker)
 end
 
-function CharacterTracker:showCustomRelationshipDialog(character, target, on_done, on_select)
-    local dialog
-    dialog = InputDialog:new{
-        title = T(_("Custom relationship: '%1' → '%2'"), character.name, target.name),
-        input_hint = _("Relationship (e.g. squire, rival, betrothed)"),
-        buttons = {
-            {
+--- Step 2: pick the relationship type
+function CharacterTracker:showRelationshipTypePicker(character, target, on_done, on_select)
+    self._rel_type_picker = showButtonDialog(
+        T(_("'%1' is ___ of '%2'"), character.name, target.name),
+        function(close)
+            local buttons = {}
+            local row = {}
+            local types = target.id and Relationships.presets(getEntityType(character), getEntityType(target)) or {}
+            for _i, key in ipairs(types) do
+                local relationship_key = key
+                table.insert(row, {
+                    text = getRelationshipLabel(key),
+                    callback = function()
+                        close()
+                        if on_select then on_select(relationship_key, false)
+                        else self:addRelationship(character, target, relationship_key, on_done, false) end
+                    end,
+                })
+                if #row >= 3 then
+                    table.insert(buttons, row)
+                    row = {}
+                end
+            end
+            if #row > 0 then
+                table.insert(buttons, row)
+            end
+
+            -- Custom type button
+            table.insert(buttons, {
+                {
+                    text = _("Custom…"),
+                    callback = function()
+                        close()
+                        self:showCustomRelationshipDialog(character, target, on_done, on_select)
+                    end,
+                },
+            })
+
+            table.insert(buttons, {
                 {
                     text = _("Cancel"),
                     id = "close",
-                    callback = function()
-                        UIManager:close(dialog)
-                    end,
+                    callback = close,
                 },
-                {
-                    text = on_select and _("Save") or _("Add"),
-                    is_enter_default = true,
-                    callback = function()
-                        local rel_type = dialog:getInputText():match("^%s*(.-)%s*$")
-                        UIManager:close(dialog)
-                        if rel_type == "" then return end
-                        if on_select then on_select(rel_type, true)
-                        else self:addRelationship(character, target, rel_type, on_done, true) end
-                    end,
-                },
-            },
-        },
+            })
+            return buttons
+        end,
+        function() self._rel_type_picker = nil end
+    )
+end
+
+function CharacterTracker:showCustomRelationshipDialog(character, target, on_done, on_select)
+    showInputDialog{
+        title = T(_("Custom relationship: '%1' → '%2'"), character.name, target.name),
+        input_hint = _("Relationship (e.g. squire, rival, betrothed)"),
+        action_label = on_select and _("Save") or _("Add"),
+        on_submit = function(rel_type)
+            if on_select then on_select(rel_type, true)
+            else self:addRelationship(character, target, rel_type, on_done, true) end
+        end,
     }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
 end
 
 function CharacterTracker:addRelationship(character, target, rel_type, on_done, is_custom)
@@ -1837,14 +1799,11 @@ function CharacterTracker:addRelationship(character, target, rel_type, on_done, 
         character.relationships = {}
     end
 
-    -- Check for duplicate
-    for _i, rel in ipairs(character.relationships) do
-        if rel.target_id == target.id and rel.type == rel_type and Relationships.isCustom(rel) == is_custom then
-            UIManager:show(InfoMessage:new{
-                text = T(_("Relationship already exists.")),
-            })
-            return
-        end
+    if Relationships.findEdge(character.relationships, target, rel_type, is_custom) then
+        UIManager:show(InfoMessage:new{
+            text = T(_("Relationship already exists.")),
+        })
+        return
     end
 
     local edge = {
@@ -1921,7 +1880,7 @@ function CharacterTracker:confirmDeleteRelationship(character, rel_index, on_don
     if not rel then return end
     local label = getRelationshipLabel(rel.type, Relationships.isCustom(rel))
 
-    UIManager:show(ConfirmBox:new{
+    confirm{
         text = T(_("Delete relationship?\n\n%1 → %2 (%3)"), character.name,
             self:getRelationshipTargetName(rel), label),
         ok_text = _("Delete"),
@@ -1931,13 +1890,10 @@ function CharacterTracker:confirmDeleteRelationship(character, rel_index, on_don
             if not index then return end
             table.remove(character.relationships, index)
             self:markDirty("rels")
-            UIManager:show(InfoMessage:new{
-                text = _("Relationship deleted."),
-                timeout = 1,
-            })
+            notify(_("Relationship deleted."), 1)
             if on_done then on_done() end
         end,
-    })
+    }
 end
 
 --- Get all relationships pointing TO an object (from other objects)
@@ -1948,7 +1904,7 @@ end
 
 function CharacterTracker:deleteCharacter(character)
     if not self:getCharacterIndex(character) then return end
-    UIManager:show(ConfirmBox:new{
+    confirm{
         text = T(_("Delete %1 '%2' and all associated data?"),
             getEntityLabel(character):lower(), character.name),
         ok_text = _("Delete"),
@@ -1976,83 +1932,33 @@ function CharacterTracker:deleteCharacter(character)
                 self.characters_sorted = false
                 self._positions = nil
                 self:markDirty("all")
-                UIManager:show(InfoMessage:new{
-                    text = T(_("%1 '%2' deleted."), getEntityLabel(character), character.name),
-                    timeout = 2,
-                })
+                notify(T(_("%1 '%2' deleted."), getEntityLabel(character), character.name), 2)
             end
         end,
-    })
+    }
 end
 
 function CharacterTracker:showRenameDialog(character, on_done)
     if not self:getCharacterIndex(character) then return end
-    local dialog
-    dialog = InputDialog:new{
-        title = T(_("Rename '%1'"), character.name),
-        input = character.name,
-        buttons = {
-            {
-                {
-                    text = _("Cancel"),
-                    id = "close",
-                    callback = function()
-                        UIManager:close(dialog)
-                    end,
-                },
-                {
-                    text = _("Rename"),
-                    is_enter_default = true,
-                    callback = function()
-                        local new_name = dialog:getInputText():match("^%s*(.-)%s*$")
-                        UIManager:close(dialog)
-                        if new_name == "" or new_name == character.name then return end
-                        if not self:canEditObject(character) then return end
-
-                        -- Check if new name conflicts with existing character
-                        local taken_by = self:isAliasOrNameTaken(new_name, character)
-                        if taken_by then
-                            UIManager:show(InfoMessage:new{
-                                text = T(_("'%1' is already used by '%2'."), new_name, taken_by),
-                            })
-                            return
-                        end
-                        local new_name_key = normalizeName(new_name)
-                        if character.aliases then
-                            for _i, alias in ipairs(character.aliases) do
-                                if normalizeName(alias) == new_name_key then
-                                    UIManager:show(InfoMessage:new{
-                                        text = T(_("'%1' is already used by '%2'."), new_name, character.name),
-                                    })
-                                    return
-                                end
-                            end
-                        end
-
-                        local old_name = character.name
-
-                        if not self:prepareIdentityChange(character, function(candidate)
-                            candidate.name = new_name
-                        end) then return end
-                        character.name = new_name
-                        normalized_name_cache[character] = nil
-                        self.characters_sorted = false
-                        self._positions = nil
-                        self:markDirty("all")
-
-                        UIManager:show(InfoMessage:new{
-                            text = T(_("Renamed '%1' → '%2'."), old_name, new_name),
-                            timeout = 2,
-                        })
-
-                        if on_done then on_done() end
-                    end,
-                },
-            },
-        },
+    local old_name = character.name
+    showInputDialog{
+        title = T(_("Rename '%1'"), old_name),
+        input = old_name,
+        action_label = _("Rename"),
+        on_submit = function(new_name)
+            if new_name == old_name or not self:canEditObject(character) then return end
+            local err = self:validatePrimaryName(character, new_name)
+            if err then notify(err); return end
+            self:applyIdentityChange(character, function(candidate)
+                candidate.name = new_name
+            end, {
+                dirty = "all",
+                message = T(_("Renamed '%1' → '%2'."), old_name, new_name),
+                timeout = 2,
+                on_done = on_done,
+            })
+        end,
     }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
 end
 
 --- Pick one of the existing names as the object's primary name. Selecting an
@@ -2062,41 +1968,35 @@ function CharacterTracker:showPrimaryNameDialog(character, on_done)
     local object_id = character.id
     local current = self:currentObject(object_id)
     if not current then return end
-    local dialog
-    local buttons = {}
-    local function addChoice(label, alias_index, selected)
+    return showButtonDialog(T(_("Primary name of '%1'"), current.name), function(close)
+        local buttons = {}
+        local function addChoice(label, alias_index, selected)
+            buttons[#buttons + 1] = {
+                {
+                    text = label,
+                    callback = function()
+                        close()
+                        local object = self:currentObject(object_id)
+                        if not object or alias_index == nil then return end
+                        if selected and not selected() then return end
+                        self:setPrimaryName(object, alias_index, on_done)
+                    end,
+                },
+            }
+        end
+        addChoice(current.name, nil)
+        for index, alias in ipairs(current.aliases or {}) do
+            addChoice(alias, index, self:itemSelection(current, "aliases", index))
+        end
         buttons[#buttons + 1] = {
             {
-                text = label,
-                callback = function()
-                    UIManager:close(dialog)
-                    local object = self:currentObject(object_id)
-                    if not object or alias_index == nil then return end
-                    if selected and not selected() then return end
-                    self:setPrimaryName(object, alias_index, on_done)
-                end,
+                text = _("Cancel"),
+                id = "close",
+                callback = close,
             },
         }
-    end
-    addChoice(current.name, nil)
-    for index, alias in ipairs(current.aliases or {}) do
-        addChoice(alias, index, self:itemSelection(current, "aliases", index))
-    end
-    buttons[#buttons + 1] = {
-        {
-            text = _("Cancel"),
-            id = "close",
-            callback = function()
-                UIManager:close(dialog)
-            end,
-        },
-    }
-    dialog = ButtonDialog:new{
-        title = T(_("Primary name of '%1'"), current.name),
-        buttons = buttons,
-        tap_close_callback = function() dialog = nil end,
-    }
-    UIManager:show(dialog)
+        return buttons
+    end)
 end
 
 function CharacterTracker:setPrimaryName(character, alias_index, on_done)
@@ -2106,20 +2006,14 @@ function CharacterTracker:setPrimaryName(character, alias_index, on_done)
     if not alias or normalizeName(alias) == cachedNameKey(character) then return end
     if not selected() then return end
     local old_name = character.name
-    if not self:prepareIdentityChange(character, function(candidate)
+    return self:applyIdentityChange(character, function(candidate)
         candidate.name, candidate.aliases[alias_index] = alias, candidate.name
-    end) then return end
-    character.name, character.aliases[alias_index] = alias, old_name
-    normalized_name_cache[character] = nil
-    self.characters_sorted = false
-    self._positions = nil
-    self:markDirty("all")
-    UIManager:show(InfoMessage:new{
-        text = T(_("Primary name: '%1' → '%2'."), old_name, alias),
+    end, {
+        dirty = "all",
+        message = T(_("Primary name: '%1' → '%2'."), old_name, alias),
         timeout = 2,
+        on_done = on_done,
     })
-    if on_done then on_done() end
-    return true
 end
 
 -- ============================================================
@@ -2128,87 +2022,70 @@ end
 
 function CharacterTracker:showRatingDialog(character, on_done)
     if not self:getCharacterIndex(character) then return end
-    local buttons = {}
-    local star_row = {}
-    local dialog
-    for i = 1, 5 do
-        table.insert(star_row, {
-            text = ("★"):rep(i),
-            callback = function()
-                UIManager:close(dialog)
-                dialog = nil
-                if not self:canEditObject(character) then return end
-                character.rating = i
-                self:markDirty()
-                if on_done then on_done() end
-            end,
-        })
-    end
-    table.insert(buttons, star_row)
-    table.insert(buttons, {
-        {
-            text = _("Clear rating"),
-            callback = function()
-                UIManager:close(dialog)
-                dialog = nil
-                if not self:canEditObject(character) then return end
-                character.rating = 0
-                self:markDirty()
-                if on_done then on_done() end
-            end,
-        },
-        {
-            text = _("Cancel"),
-            id = "close",
-            callback = function()
-                UIManager:close(dialog)
-                dialog = nil
-            end,
-        },
-    })
-    dialog = ButtonDialog:new{
-        title = T(_("Rate '%1'"), character.name),
-        buttons = buttons,
-        tap_close_callback = function() dialog = nil end,
-    }
-    UIManager:show(dialog)
-end
-
-function CharacterTracker:showRoleDialog(character, on_done)
-    if not self:getCharacterIndex(character) then return end
-    local buttons = {}
-    local dialog
-    for _i, role_def in ipairs(ROLES) do
+    return showButtonDialog(T(_("Rate '%1'"), character.name), function(close)
+        local buttons = {}
+        local star_row = {}
+        for i = 1, 5 do
+            table.insert(star_row, {
+                text = ("★"):rep(i),
+                callback = function()
+                    close()
+                    if not self:canEditObject(character) then return end
+                    character.rating = i
+                    self:markDirty()
+                    if on_done then on_done() end
+                end,
+            })
+        end
+        table.insert(buttons, star_row)
         table.insert(buttons, {
             {
-                text = role_def.label,
+                text = _("Clear rating"),
                 callback = function()
-                    UIManager:close(dialog)
-                    dialog = nil
+                    close()
                     if not self:canEditObject(character) then return end
-                    character.role = role_def.key
+                    character.rating = 0
                     self:markDirty()
                     if on_done then on_done() end
                 end,
             },
+            {
+                text = _("Cancel"),
+                id = "close",
+                callback = close,
+            },
         })
-    end
-    table.insert(buttons, {
-        {
-            text = _("Cancel"),
-            id = "close",
-            callback = function()
-                UIManager:close(dialog)
-                dialog = nil
-            end,
-        },
-    })
-    dialog = ButtonDialog:new{
-        title = T(_("Role of '%1'"), character.name),
-        buttons = buttons,
-        tap_close_callback = function() dialog = nil end,
-    }
-    UIManager:show(dialog)
+        return buttons
+    end)
+end
+
+function CharacterTracker:showRoleDialog(character, on_done)
+    if not self:getCharacterIndex(character) then return end
+    return showButtonDialog(T(_("Role of '%1'"), character.name), function(close)
+        local buttons = {}
+        for _i, role_def in ipairs(ROLES) do
+            table.insert(buttons, {
+                {
+                    text = role_def.label,
+                    callback = function()
+                        close()
+                        if not self:canEditObject(character) then return end
+                        character.role = role_def.key
+                        self:markDirty()
+                        if on_done then on_done() end
+                    end,
+                },
+            })
+        end
+        table.insert(buttons, {
+            {
+                text = _("Cancel"),
+                id = "close",
+                callback = close,
+            },
+        })
+        return buttons
+    end)
 end
 
 -- ============================================================
@@ -2237,36 +2114,12 @@ function CharacterTracker:buildCharacterDetailText(character)
         if #outgoing > 0 or #incoming > 0 then
             parts[#parts + 1] = sep .. "\n"
             parts[#parts + 1] = "  " .. _("Relationships") .. " (" .. (#outgoing + #incoming) .. ")\n"
-            local relationship_order = { faction = 1, character = 2, location = 3 }
-            local relationship_rows = {}
-            for _i, rel in ipairs(outgoing) do
-                local target = self:resolveRelationshipTarget(rel)
-                local target_nature = target and (" [" .. getEntityLabel(target) .. "]") or ""
-                local name = self:getRelationshipTargetName(rel)
-                relationship_rows[#relationship_rows + 1] = {
-                    order = target and relationship_order[getEntityType(target)] or 4,
-                    name = normalizeName(name),
-                    text = "  → " .. getRelationshipLabel(rel.type, Relationships.isCustom(rel))
-                        .. " ... " .. name .. target_nature .. "\n",
-                }
-            end
-            for _i, rel in ipairs(incoming) do
-                local source = self.character_by_id[rel.source_id]
-                local source_nature = source and (" [" .. getEntityLabel(source) .. "]") or ""
-                local name = self:getRelationshipSourceName(rel)
-                relationship_rows[#relationship_rows + 1] = {
-                    order = source and relationship_order[getEntityType(source)] or 4,
-                    name = normalizeName(name),
-                    text = "  ← " .. getRelationshipLabel(Relationships.inverse(rel.type, rel.is_custom), rel.is_custom)
-                        .. " ... " .. name .. source_nature .. "\n",
-                }
-            end
-            table.sort(relationship_rows, function(a, b)
-                if a.order ~= b.order then return a.order < b.order end
-                if a.name ~= b.name then return a.name < b.name end
-                return a.text < b.text
+            local rows = self:relationshipRows(character, function(row)
+                local nature = row.nature and (" [" .. row.nature .. "]") or ""
+                return (row.incoming and "  ← " or "  → ") .. row.label
+                    .. " ... " .. row.display_name .. nature .. "\n"
             end)
-            for _i, row in ipairs(relationship_rows) do
+            for _i, row in ipairs(rows) do
                 parts[#parts + 1] = row.text
             end
         end
@@ -2455,17 +2308,17 @@ function CharacterTracker:showMergePicker(object, on_done)
                         if not self:canEditObject(survivor) or not self:getCharacterIndex(absorbed)
                             or getEntityType(survivor) ~= getEntityType(absorbed) then return end
                         handle.close()
-                        UIManager:show(ConfirmBox:new{
+                        confirm{
                             text = T(_("Merge '%1' into '%2'?\n\n'%2' keeps its name, ID and nature. '%1' will be removed; its names, notes and links will be retained."), absorbed.name, survivor.name),
                             ok_text = _("Merge"),
                             ok_callback = function()
                                 local previous_graph = self.characters
                                 local ok, err = self:mergeObjects(survivor, absorbed, on_done)
                                 if not ok and err and not self._load_error and self.characters == previous_graph then
-                                    UIManager:show(InfoMessage:new{ text = tostring(err) })
+                                    notify(tostring(err))
                                 end
                             end,
-                        })
+                        }
                     end,
                 }
             end
@@ -2479,28 +2332,12 @@ function CharacterTracker:showObjectCandidates(candidates)
     if #candidates == 1 then return self:showCharacterDetail(candidates[1]) end
     local ids = {}
     for _, object in ipairs(candidates) do ids[object.id] = true end
-    local handle
-    handle = self:showTypedObjectMenu(_("Choose object"), function()
-        local items = {}
-        self:sortCharacters()
-        for _, object in ipairs(self.characters) do
-            if ids[object.id] then
-                local candidate = object
-                items[#items + 1] = {
-                    text = candidate.name,
-                    mandatory = getEntityLabel(candidate),
-                    character = candidate,
-                    callback = function()
-                        if not self:getCharacterIndex(candidate) then return end
-                        handle.close()
-                        self:showCharacterDetail(candidate)
-                    end,
-                }
-            end
-        end
-        return items
-    end, true, true)
-    return handle
+    return self:showObjectPicker{
+        title = _("Choose object"),
+        filter = function(object) return ids[object.id] end,
+        mandatory = function(object) return getEntityLabel(object) end,
+        on_pick = function(object) self:showCharacterDetail(object) end,
+    }
 end
 
 -- ============================================================
@@ -2575,11 +2412,15 @@ function CharacterTracker:showTypedObjectMenu(title, build_items, object_bound, 
     local active_type = "character"
     local handle
     local closed = false
-    local tab_specs = {
-        { key = "character", label = _("Characters"), empty = _("No characters tracked yet."), available = _("No characters available.") },
-        { key = "location", label = _("Locations"), empty = _("No locations tracked yet."), available = _("No locations available.") },
-        { key = "faction", label = _("Factions"), empty = _("No factions tracked yet."), available = _("No factions available.") },
-    }
+    local tab_specs = {}
+    for _, entity_type in ipairs(ENTITY_CATALOG) do
+        tab_specs[#tab_specs + 1] = {
+            key = entity_type.key,
+            label = entity_type.plural,
+            empty = entity_type.empty,
+            available = entity_type.available,
+        }
+    end
     if select_nonempty then
         local items = build_items()
         for _, spec in ipairs(tab_specs) do
@@ -2767,6 +2608,20 @@ end
 -- SERIES MANAGEMENT
 -- ============================================================
 
+--- Build the shared series picker rows. The caller owns closing its menu.
+function CharacterTracker:buildSeriesItems(series, on_pick)
+    local items = {}
+    for _i, s in ipairs(series) do
+        items[#items + 1] = {
+            text = T(_("%1 (%2 objects)"), s.name, s.count),
+            callback = function()
+                on_pick(s)
+            end,
+        }
+    end
+    return items
+end
+
 function CharacterTracker:showLinkSeriesDialog()
     local available = self:getAvailableSeries()
 
@@ -2774,16 +2629,10 @@ function CharacterTracker:showLinkSeriesDialog()
     if #available > 0 then
         local handle
         local function buildItems()
-            local items = {}
-            for _i, s in ipairs(available) do
-                items[#items + 1] = {
-                    text = T(_("%1 (%2 objects)"), s.name, s.count),
-                    callback = function()
-                        handle.close()
-                        self:linkToSeries(s.name, s.path)
-                    end,
-                }
-            end
+            local items = self:buildSeriesItems(available, function(s)
+                handle.close()
+                self:linkToSeries(s.name, s.path)
+            end)
             items[#items + 1] = {
                 text = _("＋ New series"),
                 callback = function()
@@ -2810,15 +2659,9 @@ end
 function CharacterTracker:showDeleteSeriesDialog()
     local handle
     local function buildItems()
-        local items = {}
-        for _i, s in ipairs(self:getAvailableSeries()) do
-            items[#items + 1] = {
-                text = T(_("%1 (%2 objects)"), s.name, s.count),
-                callback = function()
-                    self:confirmDeleteSeries(s, handle.refresh)
-                end,
-            }
-        end
+        local items = self:buildSeriesItems(self:getAvailableSeries(), function(s)
+            self:confirmDeleteSeries(s, handle.refresh)
+        end)
         if #items == 0 then
             items[#items + 1] = {
                 text = _("No series to delete."),
@@ -2831,39 +2674,15 @@ function CharacterTracker:showDeleteSeriesDialog()
 end
 
 function CharacterTracker:showNewSeriesDialog()
-    local dialog
-    dialog = InputDialog:new{
+    showInputDialog{
         title = _("New series"),
         input_hint = _("Series name (e.g. A Song of Ice and Fire)"),
-        buttons = {
-            {
-                {
-                    text = _("Cancel"),
-                    id = "close",
-                    callback = function()
-                        UIManager:close(dialog)
-                    end,
-                },
-                {
-                    text = _("Create & link"),
-                    is_enter_default = true,
-                    callback = function()
-                        local series = dialog:getInputText():match("^%s*(.-)%s*$")
-                        UIManager:close(dialog)
-                        if series == "" then
-                            UIManager:show(InfoMessage:new{
-                                text = _("Series name cannot be empty."),
-                            })
-                            return
-                        end
-                        self:linkToSeries(series)
-                    end,
-                },
-            },
-        },
+        action_label = _("Create & link"),
+        empty_message = _("Series name cannot be empty."),
+        on_submit = function(series)
+            self:linkToSeries(series)
+        end,
     }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
 end
 
 -- Source persistence is allowed, but a failed transition must restore active
@@ -2970,7 +2789,7 @@ function CharacterTracker:unlinkFromSeries()
     local series = self:getSeriesName()
     if not series or series == "" then return end
 
-    UIManager:show(ConfirmBox:new{
+    confirm{
         text = T(_("Unlink this book from series '%1'?\n\nThe shared objects will remain in the series. This book will go back to its own object list."), series),
         ok_text = _("Unlink"),
         ok_callback = function()
@@ -2983,14 +2802,11 @@ function CharacterTracker:unlinkFromSeries()
             written, err = writeBookData(self, objects, status, path, candidates)
             if not written then return transitionFailed(self, restore, err) end
             commitSeriesTransition(self, nil, written, objects, candidates)
-            if status.warning then UIManager:show(InfoMessage:new{ text = status.warning }) end
-            UIManager:show(InfoMessage:new{
-                text = T(_("Unlinked from series '%1'."), series),
-                timeout = 2,
-            })
+            if status.warning then notify(status.warning) end
+            notify(T(_("Unlinked from series '%1'."), series), 2)
             return true
         end,
-    })
+    }
 end
 
 --- List all available series files
@@ -3081,7 +2897,7 @@ function CharacterTracker:addToMainMenu(menu_items)
 end
 
 function CharacterTracker:confirmDeleteSeries(s, on_done)
-    UIManager:show(ConfirmBox:new{
+    confirm{
         text = T(_("Delete series '%1'?\n\nThis will permanently remove the shared object file (%2 objects). Books currently linked to this series will lose access to its objects."), s.name, s.count),
         ok_text = _("Delete"),
         ok_callback = function()
@@ -3122,55 +2938,48 @@ function CharacterTracker:confirmDeleteSeries(s, on_done)
             if not deleted then return transitionFailed(self, restore, err) end
             if active then commitSeriesTransition(self, nil, path, objects, candidates) end
             self._series_cache = nil
-            UIManager:show(InfoMessage:new{
-                text = T(_("Deleted series '%1'."), s.name),
-                timeout = 2,
-            })
+            notify(T(_("Deleted series '%1'."), s.name), 2)
             if on_done then on_done() end
             return true
         end,
-    })
+    }
 end
 
 function CharacterTracker:showSeriesOptions()
     local series = self:getSeriesName()
-    local buttons = {
-        {
-            {
-                text = _("Switch series"),
-                callback = function()
-                    UIManager:close(self._series_dialog)
-                    self._series_dialog = nil
-                    self:showLinkSeriesDialog()
-                end,
-            },
-        },
-        {
-            {
-                text = _("Unlink from series"),
-                callback = function()
-                    UIManager:close(self._series_dialog)
-                    self._series_dialog = nil
-                    self:unlinkFromSeries()
-                end,
-            },
-        },
-        {
-            {
-                text = _("Close"),
-                id = "close",
-                callback = function()
-                    UIManager:close(self._series_dialog)
-                    self._series_dialog = nil
-                end,
-            },
-        },
-    }
-    self._series_dialog = ButtonDialog:new{
-        title = T(_("Series: %1\n%2 shared objects"), series, #self.characters),
-        buttons = buttons,
-    }
-    UIManager:show(self._series_dialog)
+    self._series_dialog = showButtonDialog(
+        T(_("Series: %1\n%2 shared objects"), series, #self.characters),
+        function(close)
+            return {
+                {
+                    {
+                        text = _("Switch series"),
+                        callback = function()
+                            close()
+                            self:showLinkSeriesDialog()
+                        end,
+                    },
+                },
+                {
+                    {
+                        text = _("Unlink from series"),
+                        callback = function()
+                            close()
+                            self:unlinkFromSeries()
+                        end,
+                    },
+                },
+                {
+                    {
+                        text = _("Close"),
+                        id = "close",
+                        callback = close,
+                    },
+                },
+            }
+        end,
+        function() self._series_dialog = nil end
+    )
 end
 
 return CharacterTracker
