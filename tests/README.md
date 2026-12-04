@@ -26,7 +26,7 @@ luajit tests/check_modules.lua charactertracker.koplugin/*.lua
 git diff --check
 ```
 
-Expect **0 failed** per full suite, and **4 modules compiled and loaded** per
+Expect **0 failed** per full suite, and **5 modules compiled and loaded** per
 module check. A failed test or module load exits nonzero.
 The module checker compiles and executes all supplied files with KOReader stubs;
 the shell glob includes every current plugin Lua module, including `_meta.lua`.
@@ -115,7 +115,7 @@ against corrected behavior, not tests expecting the original bugs.
 | --- | --- |
 | New objects default to character | `UI highlight immediately creates a default character without storing an anchor`; model/add-character paths, explicit location/faction cases. |
 | One Nature tap cycles all types and preserves fields/links | `actions_spec.lua`: `nature cycles all types preserving identity metadata and relationships`, incoming legacy-identity/capture/ambiguity cases, failed save; `ui_spec.lua`: `UI Nature cycles in one tap and refreshes despite failed save`. |
-| Invert swaps endpoints, any types, exact label, reverse dedup | `actions_spec.lua`: cross-type metadata retention, existing legacy reverse edge, stale/missing/ambiguous/self rejection, all-action save failures; `ui_spec.lua`: incoming/outgoing Invert and explicit target opening. |
+| Invert swaps endpoints and uses reciprocals for presets or literal custom labels | `actions_spec.lua`: inverse-preset deduplication and custom twins, metadata retention, stale/missing/ambiguous/self rejection and save failures; `ui_spec.lua`: pair-specific choices, incoming/outgoing labels, French labels and custom round trips. |
 | Merge picker same-type/sorted/confirmed; core rejects mismatch | `ui_spec.lua`: Merge picker filtering/sorting/confirmation and confirmation type recheck; `actions_spec.lua`: fusion rejects cross-type/missing/identical/duplicate IDs, every same-type pair. |
 | Survivor ID/name/type; absorbed aliases, notes, max rating/role conflicts | `actions_spec.lua`: `fusion preserves survivor identity and combines aliases notes and conflicting metadata`, empty roles/all types, duplicate own aliases/notes, duplicate edge metadata. |
 | Redirect incoming/outgoing ID and legacy links; no silent graph loss | `actions_spec.lua`: cyclic/legacy/typed links, created vs pre-existing self-links, original-snapshot identity and ambiguous rejection; `series_spec.lua`: ID remap, orphan reservation and capture prevention. |

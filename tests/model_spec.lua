@@ -1,6 +1,70 @@
 local s = require("support")
 local test, eq, entity = s.test, s.eq, s.entity
 
+test("relationship migration converts approved legacy values without losing metadata", function()
+    local cases = {
+        { "father", "parent of" }, { "mother", "parent of" },
+        { "son", "child of" }, { "daughter", "child of" },
+        { "brother", "sibling of" }, { "sister", "sibling of" },
+        { "spouse", "lover of" }, { "lover", "lover of" },
+        { "servant", "works for" }, { "master", "boss of" }, { "mentor", "mentor of" },
+    }
+    local a, b = entity("a", "A"), entity("b", "B")
+    for _, case in ipairs(cases) do
+        a.relationships[#a.relationships + 1] = { target_id = "b", type = case[1], page = 42 }
+    end
+    local t = s.fresh({ a, b })
+    eq(t:migrateData(true), true)
+    for i, case in ipairs(cases) do
+        eq(a.relationships[i].type, case[2], case[1]); eq(a.relationships[i].page, 42)
+        eq(a.relationships[i].target_id, "b")
+    end
+    eq(#a.relationships, #cases)
+    eq(t:migrateData(true), false)
+end)
+
+test("relationship migration respects endpoint types and preserves unmatched values", function()
+    local a, l, f, f2, l2 = entity("a", "A"), entity("l", "L", "location"),
+        entity("f", "F", "faction"), entity("f2", "F2", "faction"), entity("l2", "L2", "location")
+    a.relationships = { { target_id = "l", type = "from_location" },
+        { target_id = "f", type = "belongs_to_faction" },
+        { target_id = "l", type = "father" }, { target_id = "absent", type = "father" },
+        { target_id = "absent", type = "located" }, { target_id = "f", type = "unknown custom" } }
+    f.relationships = { { target_id = "f2", type = "inside_faction" },
+        { target_id = "l", type = "present_in" } }
+    l.relationships = { { target_id = "l2", type = "inside_location" } }
+    local t = s.fresh({ a, l, f, f2, l2 })
+    eq(t:migrateData(true), true)
+    local expected = { "from", "member of", "father", "father", "part of", "unknown custom" }
+    for i, wanted in ipairs(expected) do eq(a.relationships[i].type, wanted) end
+    eq(a.relationships[4].target_id, "absent"); eq(a.relationships[5].target_id, "absent")
+    eq(f.relationships[1].type, "part of"); eq(f.relationships[2].type, "present_in")
+    eq(l.relationships[1].type, "part of")
+    eq(t:migrateData(true), false)
+end)
+
+test("relationship custom and occupied metadata survive migration", function()
+    local a, b = entity("a", "A"), entity("b", "B")
+    a.relationships = {
+        { target_id = "b", type = "father", _charactertracker_relation_v1 = "charactertracker:custom:v1" },
+        { target_id = "b", type = "father", _charactertracker_relation_v1 = { user = "data" } },
+        { target_id = "b", type = "parent of" },
+        { target_id = "missing", type = "located", _charactertracker_relation_v1 = "user value",
+            _charactertracker_relation_v1_1 = "also user data" },
+    }
+    local t = s.fresh({ a, b })
+    t:migrateData(true)
+    eq(a.relationships[1].type, "father")
+    eq(a.relationships[2].type, "parent of"); eq(a.relationships[2]._charactertracker_relation_v1.user, "data")
+    local relation = require("relationships")
+    eq(relation.inverse(a.relationships[3].type, relation.isCustom(a.relationships[3])), "parent of")
+    eq(a.relationships[4].type, "part of"); eq(a.relationships[4].target_id, "missing")
+    eq(a.relationships[4]._charactertracker_relation_v1, "user value")
+    eq(a.relationships[4]._charactertracker_relation_v1_1, "also user data")
+    eq(relation.isCustom(a.relationships[4]), false)
+    eq(t:migrateData(true), false)
+end)
+
 test("normalize rejects malformed roots instead of producing an empty database", function()
     local model = s.model()
     for _, value in ipairs({ false, 3, "bad", { name = "not an array" }, { [2] = {} }, { false } }) do
@@ -149,7 +213,9 @@ test("import preserves typed and ambiguous legacy links and nested metadata", fu
     eq(added, 1); eq(result[4].id, "ct-import-1")
     eq(result[3].relationships[1].target, "Shared"); eq(result[3].relationships[1].info.page, 3)
     eq(result[3].relationships[2].target_id, "b")
-    eq(#result[4].relationships, 1); eq(result[4].relationships[1].target, "Missing")
+    eq(#result[4].relationships, 2); eq(result[4].relationships[1].target, "Missing")
+    eq(result[4].relationships[2].target, "Missing")
+    eq(result[4].relationships[2].info.page, 3)
     eq(result[4].relationships[1].info.page, 3)
     eq(codec.encode(dest), before_d); eq(codec.encode(source), before_s)
 end)

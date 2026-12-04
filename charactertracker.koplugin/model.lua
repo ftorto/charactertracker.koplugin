@@ -1,4 +1,5 @@
 -- Pure Lua 5.1 data helpers. No KOReader, filesystem or UI dependencies.
+local Relationships = require("relationships")
 local model = {}
 local entity_types = { character = true, location = true, faction = true }
 
@@ -290,7 +291,6 @@ function model.import(destination, source, normalize_name)
         for _, object in ipairs(graph) do ids[object.id] = true end
         local _, find = nameIndex(graph, normalize)
         for _, object in ipairs(graph) do
-            local edges, edge_keys = {}, {}
             for _, edge in ipairs(object.relationships) do
                 if edge.target_id then
                     if ids[edge.target_id] then edge.target = nil end
@@ -302,9 +302,7 @@ function model.import(destination, source, normalize_name)
                         unresolved_names[#unresolved_names + 1] = edge
                     end
                 end
-                appendDistinct(edges, edge, edge_keys)
             end
-            object.relationships = edges
         end
     end
     canonicalize(result)
@@ -355,13 +353,27 @@ function model.import(destination, source, normalize_name)
     end
     for index, object in ipairs(incoming) do
         local target = targets[index]
-        local edge_keys = distinctKeys(target.relationships)
+        -- Reuse at most one destination occurrence per incoming occurrence.
+        -- This retains duplicates already present in either snapshot, including
+        -- legacy types that became identical during migration.
+        local remaining = {}
+        for _, edge in ipairs(target.relationships) do
+            local key = describe(edge)
+            remaining[key] = (remaining[key] or 0) + 1
+        end
         for _, relationship in ipairs(object.relationships) do
             local edge = model.copy(relationship)
             local was_self = edge.target_id == object.id
             if edge.target_id and id_map[edge.target_id] then edge.target_id = id_map[edge.target_id] end
             -- Only remove self-links created by remapping; preserve prior user data.
-            if was_self or edge.target_id ~= target.id then appendDistinct(target.relationships, edge, edge_keys) end
+            if was_self or edge.target_id ~= target.id then
+                local key = describe(edge)
+                if (remaining[key] or 0) > 0 then
+                    remaining[key] = remaining[key] - 1
+                else
+                    target.relationships[#target.relationships + 1] = edge
+                end
+            end
         end
     end
     return result, added
@@ -440,7 +452,10 @@ function model.merge(objects, survivor_id, absorbed_id, normalize_name)
                 local same_target = edge.target_id and edge.target_id == existing.target_id
                     or (not edge.target_id and not existing.target_id and edge.target == existing.target
                         and edge.target_type == existing.target_type)
-                if same_target and edge.type == existing.type then duplicate = existing; break end
+                if same_target and edge.type == existing.type
+                    and Relationships.isCustom(edge) == Relationships.isCustom(existing) then
+                    duplicate = existing; break
+                end
             end
             if duplicate then
                 for key, value in pairs(edge) do

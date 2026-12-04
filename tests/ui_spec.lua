@@ -32,6 +32,77 @@ local function count(t)
     return n
 end
 
+test("UI presents directional presets after choosing any target type", function()
+    local cases = {
+        { "character", "character", "Parent of", "parent of" },
+        { "character", "location", "From", "from" },
+        { "character", "faction", "Member of", "member of" },
+        { "location", "character", "Origin of", "origin of" },
+        { "location", "faction", "Base of", "base of" },
+        { "location", "location", "Part of", "part of" },
+        { "faction", "character", "Has member", "has member" },
+        { "faction", "location", "Based in", "based in" },
+        { "faction", "faction", "Contains", "contains" },
+    }
+    for _, case in ipairs(cases) do
+        local a, b = entity("a", "A", case[1]), entity("b", "B", case[2])
+        local t = tracker({ a, b })
+        local picker = t:showAddRelationshipPicker(a)
+        local tab = case[2] == "character" and 1 or case[2] == "location" and 2 or 3
+        picker.tabs.buttons[1][tab].callback()
+        eq(picker.menu.item_table[1].text, "B")
+        picker.menu.item_table[1].callback()
+        eq(#a.relationships, 0)
+        local dialog = last(); assert(button(dialog, "Custom")); button(dialog, case[3])()
+        eq(a.relationships[1].type, case[4]); eq(a.relationships[1].target_id, "b")
+    end
+end)
+
+test("UI incoming labels and inversion use reciprocals but custom labels remain literal", function()
+    for _, case in ipairs({ { "parent of", "child of", false }, { "member of", "has member", false },
+        { "part of", "contains", false }, { "ally", "ally", false }, { "parent of", "parent of", true } }) do
+        local a, b = entity("a", "A"), entity("b", "B")
+        local t = tracker({ a, b })
+        t:addRelationship(a, b, case[1], nil, case[3])
+        local row = t:showRelationshipManager(b).menu.item_table[1].text
+        assert(row:lower():find(case[2], 1, true), row)
+        t:showCharacterDetail(b)
+        assert(last().text:lower():find(case[2], 1, true))
+        assert(t:invertRelationship(a, 1))
+        eq(b.relationships[1].type, case[2]); eq(b.relationships[1].target_id, "a")
+        t:migrateData(true)
+        eq(b.relationships[1].type, case[2])
+        if case[3] then
+            eq(require("relationships").isCustom(b.relationships[1]), true)
+        end
+    end
+end)
+
+test("UI custom old preset string stays literal after reload and inversion", function()
+    local a, b = entity("a", "A"), entity("b", "B")
+    local t = tracker({ a, b })
+    t:showRelationshipTypePicker(a, b); button(last(), "Custom")()
+    local d = last(); d.input = "father"; button(d, "Add")()
+    t:migrateData(true)
+    eq(a.relationships[1].type, "father")
+    assert(t:invertRelationship(a, 1)); eq(b.relationships[1].type, "father")
+end)
+
+test("UI translates presets to French without translating custom text", function()
+    local gettext = require("gettext")
+    gettext.current_lang = "fr_FR"
+    local ok, err = pcall(function()
+        local a, b = entity("a", "A"), entity("b", "B")
+        local t = tracker({ a, b })
+        t:showRelationshipTypePicker(a, b); button(last(), "Parent de")()
+        assert(t:showRelationshipManager(b).menu.item_table[1].text:find("Enfant de", 1, true))
+        t:addRelationship(a, b, "parent of", nil, true)
+        assert(t:showRelationshipManager(a).menu.item_table[2].text:find("parent of", 1, true))
+    end)
+    gettext.current_lang = "C"
+    assert(ok, err)
+end)
+
 test("UI adding an object rejects capture without partially pinning legacy links", function()
     local a, b = entity("a", "Alice"), entity("b", "Source")
     b.relationships = { { target = "Alice", type = "known" },
@@ -194,22 +265,22 @@ test("UI relationship picker filters types and selects a location", function()
     tabs[3].callback(); eq(handle.menu.item_table[1].text, "Guild")
     tabs[2].callback(); eq(handle.menu.item_table[1].text, "Castle")
     handle.menu.item_table[1].callback()
+    button(last(), "From")()
     eq(handle.menu.closed, true); eq(a.relationships[1].target_id, "l")
-    eq(a.relationships[1].type, "from_location")
+    eq(a.relationships[1].type, "from")
 end)
 
-test("UI relationship picker respects same-type restrictions and empty tabs", function()
+test("UI relationship picker offers all target types without the source itself", function()
     local l, other = entity("l", "Castle", "location"), entity("o", "Village", "location")
     local t = tracker({ l, other, entity("a", "Alice"), entity("f", "Guild", "faction") })
     local handle = t:showAddRelationshipPicker(l)
     local tabs = handle.tabs and handle.tabs.buttons[1]
     assert(tabs, "relationship picker must provide type tabs")
-    eq(handle.menu.item_table[1].text, "Village")
-    tabs[1].callback(); eq(handle.menu.item_table[1].enabled, false)
-    eq(handle.menu.item_table[1].callback, nil)
-    tabs[3].callback(); eq(handle.menu.item_table[1].enabled, false)
+    tabs[1].callback(); eq(handle.menu.item_table[1].text, "Alice")
+    tabs[3].callback(); eq(handle.menu.item_table[1].text, "Guild")
     tabs[2].callback(); handle.menu.item_table[1].callback()
-    eq(l.relationships[1].target_id, "o"); eq(l.relationships[1].type, "inside_location")
+    button(last(), "Part of")()
+    eq(l.relationships[1].target_id, "o"); eq(l.relationships[1].type, "part of")
 end)
 
 test("UI relationship picker refreshes the selected tab and closes with its source", function()
@@ -232,13 +303,14 @@ test("UI faction relationship picker offers same-type and location targets", fun
     local t = tracker({ f, other, entity("a", "Alice"), entity("l", "Castle", "location") })
     local handle = t:showAddRelationshipPicker(f)
     local tabs = handle.tabs.buttons[1]
-    tabs[1].callback(); eq(handle.menu.item_table[1].enabled, false)
+    tabs[1].callback(); eq(handle.menu.item_table[1].text, "Alice")
     tabs[2].callback(); eq(handle.menu.item_table[1].text, "Castle")
     tabs[3].callback(); handle.menu.item_table[1].callback()
-    eq(f.relationships[1].target_id, "o"); eq(f.relationships[1].type, "inside_faction")
+    button(last(), "Part of")()
+    eq(f.relationships[1].target_id, "o"); eq(f.relationships[1].type, "part of")
 end)
 
-test("UI faction relationship picker adds a present-in link to a location", function()
+test("UI faction relationship picker adds a based-in link to a location", function()
     local faction, location = entity("f", "Guild", "faction"), entity("l", "Castle", "location")
     local t = tracker({ faction, location })
     local handle = t:showAddRelationshipPicker(faction)
@@ -247,9 +319,10 @@ test("UI faction relationship picker adds a present-in link to a location", func
     tabs[2].callback()
     eq(handle.menu.item_table[1].text, "Castle")
     handle.menu.item_table[1].callback()
+    button(last(), "Based in")()
 
     eq(faction.relationships[1].target_id, "l")
-    eq(faction.relationships[1].type, "present_in")
+    eq(faction.relationships[1].type, "based in")
 end)
 
 test("UI ambiguous picker filters candidates with independently refreshed tabs", function()
@@ -499,11 +572,11 @@ test("UI changes relationship type from either endpoint without losing metadata"
         t:showCharacterDetail(a); local sheet = last()
         t:showRelationshipManager(incoming and b or a); local list = menu()
         list.item_table[1].callback(); button(last(), "Change type")()
-        button(last(), "Enemy")()
+        button(last(), "Lives in")()
         eq(#a.relationships, 1); eq(a.relationships[1], edge)
-        eq(edge.target_id, "b"); eq(edge.type, "enemy"); eq(edge.custom, "preserved")
-        assert(list.item_table[1].text:find("Enemy", 1, true))
-        assert(sheet.text:find("Enemy", 1, true)); eq(t._dirty, true)
+        eq(edge.target_id, "b"); eq(edge.type, "lives in"); eq(edge.custom, "preserved")
+        assert(list.item_table[1].text:find(incoming and "Home to" or "Lives in", 1, true))
+        assert(sheet.text:find("Lives in", 1, true)); eq(t._dirty, true)
     end
 end)
 
@@ -515,18 +588,19 @@ test("UI changes a relationship to a custom type and back to a special type", fu
     list.item_table[1].callback(); button(last(), "Change type")(); button(last(), "Custom")()
     local dialog = last(); dialog.input = "  rival  "; button(dialog, "Save")()
     eq(a.relationships[1].type, "rival")
-    list.item_table[1].callback(); button(last(), "Change type")(); button(last(), "From location")()
-    eq(a.relationships[1].type, "from_location")
+    list.item_table[1].callback(); button(last(), "Change type")(); button(last(), "From")()
+    eq(a.relationships[1].type, "from")
 end)
 
-test("UI changes a faction-to-location relationship to present in", function()
+test("UI changes a faction-to-location relationship to a custom present in", function()
     local faction, location = entity("f", "Guild", "faction"), entity("l", "Castle", "location")
     faction.relationships = { { target_id = "l", type = "custom" } }
     local t = tracker({ faction, location })
 
     t:showRelationshipManager(faction).menu.item_table[1].callback()
     button(last(), "Change type")()
-    button(last(), "Present in")()
+    button(last(), "Custom")()
+    local dialog = last(); dialog.input = "present_in"; button(dialog, "Save")()
 
     eq(faction.relationships[1].type, "present_in")
 end)
@@ -552,7 +626,8 @@ test("UI type editing leaves unresolved links intact", function()
     a.relationships = { edge }
     local t = tracker({ a })
     local list = t:showRelationshipManager(a).menu
-    list.item_table[1].callback(); button(last(), "Change type")(); button(last(), "Ally")()
+    list.item_table[1].callback(); button(last(), "Change type")(); button(last(), "Custom")()
+    local dialog = last(); dialog.input = "ally"; button(dialog, "Save")()
     eq(edge.type, "ally"); eq(edge.target, "Unknown person"); eq(edge.extra, "keep")
 end)
 
@@ -560,6 +635,7 @@ test("UI type editing rejects an existing relationship to the same target", func
     local a, b = entity("a", "A"), entity("b", "B")
     a.relationships = { { target_id = "b", type = "friend" }, { target_id = "b", type = "enemy" } }
     local t = tracker({ a, b })
+    t:migrateData(true)
     t:showRelationshipActionsDialog(a, 1); button(last(), "Change type")(); button(last(), "Enemy")()
     eq(a.relationships[1].type, "friend"); eq(#a.relationships, 2)
     assert(last().text:find("already exists", 1, true))
@@ -633,7 +709,7 @@ test("UI relationship rows open the other endpoint from either direction", funct
         t:showRelationshipManager(case.object)
         menu().item_table[1].callback()
         local actions = last()
-        eq(actions.title, "A → B (Located)")
+        eq(actions.title, "A → B (located)")
         button(actions, case.open)()
         eq(last().title, case.title); assert(last().text)
     end
