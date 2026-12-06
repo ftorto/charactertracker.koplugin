@@ -50,7 +50,7 @@ test("UI presents directional presets after choosing any target type", function(
         local picker = t:showAddRelationshipPicker(a)
         local tab = case[2] == "character" and 1 or case[2] == "location" and 2 or 3
         picker.tabs.buttons[1][tab].callback()
-        eq(picker.menu.item_table[1].text, "B")
+        eq(picker.menu.item_table[1].text, "B ★")
         picker.menu.item_table[1].callback()
         eq(#a.relationships, 0)
         local dialog = last(); assert(button(dialog, "Custom")); button(dialog, case[3])()
@@ -248,6 +248,45 @@ test("UI main list keeps names on the left and metadata on the right", function(
     eq(handle.menu.item_table[3].mandatory, "2 relations")
 end)
 
+test("UI global, merge and relationship lists share alias rows and dispatch actions", function()
+    local keeper, absorbed = entity("keeper", "Keeper"), entity("absorbed", "Zulu")
+    absorbed.aliases = { "Alias" }
+    local source, target = entity("source", "Source"), entity("target", "Castle", "location")
+    target.aliases = { "Citadel" }
+    local t = tracker({ keeper, absorbed, source, target })
+
+    local global = t:showCharacterList()
+    local function findItem(handle, text)
+        for _, item in ipairs(handle.menu.item_table) do
+            if item.text == text then return item end
+        end
+    end
+    local global_alias = findItem(global, "Alias")
+    assert(global_alias); eq(global_alias.character, absorbed)
+
+    local merge = t:showMergePicker(keeper)
+    local merge_alias = findItem(merge, "Alias")
+    assert(merge_alias); eq(merge_alias.character, absorbed)
+    merge_alias.callback()
+    local confirmation = last()
+    confirmation.ok_callback()
+    local merged_aliases = t:getCharacterByName("Keeper").aliases
+    local retained_alias = false
+    for _, alias in ipairs(merged_aliases) do
+        if alias == "Alias" then retained_alias = true end
+    end
+    assert(retained_alias)
+
+    source = t:currentObject("source")
+    local relationships = t:showAddRelationshipPicker(source)
+    relationships.tabs.buttons[1][2].callback()
+    local relation_alias = findItem(relationships, "Citadel")
+    assert(relation_alias); eq(relation_alias.character.id, "target")
+    relation_alias.callback()
+    button(last(), "From")()
+    eq(source.relationships[1].target_id, "target")
+end)
+
 test("UI main list refreshes alias rows after adding editing and deleting an alias", function()
     local a = entity("a", "Middle"); local t = tracker({ a })
     local handle = t:showCharacterList()
@@ -297,9 +336,9 @@ test("UI relationship picker filters types and selects a location", function()
     local handle = t:showAddRelationshipPicker(a)
     local tabs = handle.tabs and handle.tabs.buttons[1]
     assert(tabs, "relationship picker must provide type tabs")
-    eq(#handle.menu.item_table, 1); eq(handle.menu.item_table[1].text, "Bob")
-    tabs[3].callback(); eq(handle.menu.item_table[1].text, "Guild")
-    tabs[2].callback(); eq(handle.menu.item_table[1].text, "Castle")
+    eq(#handle.menu.item_table, 1); eq(handle.menu.item_table[1].text, "Bob ★")
+    tabs[3].callback(); eq(handle.menu.item_table[1].text, "Guild ★")
+    tabs[2].callback(); eq(handle.menu.item_table[1].text, "Castle ★")
     handle.menu.item_table[1].callback()
     button(last(), "From")()
     eq(handle.menu.closed, true); eq(a.relationships[1].target_id, "l")
@@ -312,8 +351,8 @@ test("UI relationship picker offers all target types without the source itself",
     local handle = t:showAddRelationshipPicker(l)
     local tabs = handle.tabs and handle.tabs.buttons[1]
     assert(tabs, "relationship picker must provide type tabs")
-    tabs[1].callback(); eq(handle.menu.item_table[1].text, "Alice")
-    tabs[3].callback(); eq(handle.menu.item_table[1].text, "Guild")
+    tabs[1].callback(); eq(handle.menu.item_table[1].text, "Alice ★")
+    tabs[3].callback(); eq(handle.menu.item_table[1].text, "Guild ★")
     tabs[2].callback(); handle.menu.item_table[1].callback()
     button(last(), "Part of")()
     eq(l.relationships[1].target_id, "o"); eq(l.relationships[1].type, "part of")
@@ -324,10 +363,10 @@ test("UI relationship picker refreshes the selected tab and closes with its sour
     local t = tracker({ a, l })
     local handle = t:showAddRelationshipPicker(a)
     local tabs = handle.tabs.buttons[1]
-    eq(handle.menu.item_table[1].text, "Castle")
+    eq(handle.menu.item_table[1].text, "Castle ★")
     tabs[3].callback(); eq(handle.menu.item_table[1].enabled, false)
     t:addEntity("Guild", nil, "faction")
-    eq(handle.menu.item_table[1].text, "Guild")
+    eq(handle.menu.item_table[1].text, "Guild ★")
     eq(tabs[3].enabled_func(), false)
     t:deleteCharacter(a); last().ok_callback()
     eq(handle.menu.closed, true); eq(count(t), 0)
@@ -339,8 +378,8 @@ test("UI faction relationship picker offers same-type and location targets", fun
     local t = tracker({ f, other, entity("a", "Alice"), entity("l", "Castle", "location") })
     local handle = t:showAddRelationshipPicker(f)
     local tabs = handle.tabs.buttons[1]
-    tabs[1].callback(); eq(handle.menu.item_table[1].text, "Alice")
-    tabs[2].callback(); eq(handle.menu.item_table[1].text, "Castle")
+    tabs[1].callback(); eq(handle.menu.item_table[1].text, "Alice ★")
+    tabs[2].callback(); eq(handle.menu.item_table[1].text, "Castle ★")
     tabs[3].callback(); handle.menu.item_table[1].callback()
     button(last(), "Part of")()
     eq(f.relationships[1].target_id, "o"); eq(f.relationships[1].type, "part of")
@@ -353,7 +392,7 @@ test("UI faction relationship picker adds a based-in link to a location", functi
     local tabs = handle.tabs.buttons[1]
 
     tabs[2].callback()
-    eq(handle.menu.item_table[1].text, "Castle")
+    eq(handle.menu.item_table[1].text, "Castle ★")
     handle.menu.item_table[1].callback()
     button(last(), "Based in")()
 
@@ -372,7 +411,7 @@ test("UI ambiguous picker filters candidates with independently refreshed tabs",
     tabs[2].callback(); eq(first.menu.item_table[1].mandatory, "Location")
     eq(second.menu.item_table[1].mandatory, "Character")
     input(t, "showRenameDialog", l, "Renamed", "Rename")()
-    eq(first.menu.item_table[1].text, "Renamed")
+    eq(first.menu.item_table[1].text, "Renamed ★")
     first.menu.item_table[1].callback(); eq(last().title, "Renamed (Location)")
     eq(first.menu.closed, true); second.close()
 end)
@@ -572,8 +611,8 @@ test("UI Merge picker filters sorts confirms and refreshes detached dirty graph"
     t:showCharacterDetail(b); local absorbed_sheet = last()
     t:showCharacterDetail(a); local sheet = last()
     button(sheet, "Merge")(); local picker = menu()
-    eq(#picker.item_table, 2); eq(picker.item_table[1].text, "Alpha")
-    eq(picker.item_table[2].text, "Zulu"); picker.item_table[2].callback()
+    eq(#picker.item_table, 2); eq(picker.item_table[1].text, "Alpha ★")
+    eq(picker.item_table[2].text, "Zulu ★"); picker.item_table[2].callback()
     local confirm = last(); assert(confirm.text:find("Keeper", 1, true)); assert(confirm.text:find("Zulu", 1, true))
     eq(#t.characters, 4); confirm.ok_callback()
     eq(#t.characters, 3); eq(#list.item_table, 3); eq(absorbed_sheet.closed, true)

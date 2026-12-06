@@ -203,8 +203,13 @@ Lupa bridge, the twelve-issue regression map and the physical-device checklist.
 CI runs the same Lua runner on both native runtimes. Stubbed tests do not prove
 native rendering, e-ink repainting or physical-device compatibility.
 
-Production modules: `_meta.lua` (metadata), `main.lua` (KOReader integration/UI),
-`model.lua` (validation/identity/graph operations), `storage.lua` (checked I/O).
+Production modules: `_meta.lua` (metadata), `main.lua` (KOReader lifecycle,
+dataset management and persistence), `ui_components.lua` (reusable menus),
+`object_list.lua` (shared alias-aware list and picker) and `object_detail.lua`
+(object view), `actions_*.lua`
+(object, note, alias, relationship, rating and merge actions), `series_ui.lua`
+(series dialogs), `model.lua` (validation/identity/graph operations), and
+`storage.lua` (checked I/O).
 
 ## License
 

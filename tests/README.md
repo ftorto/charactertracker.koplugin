@@ -26,7 +26,7 @@ luajit tests/check_modules.lua charactertracker.koplugin/*.lua
 git diff --check
 ```
 
-Expect **0 failed** per full suite, and **5 modules compiled and loaded** per
+Expect **0 failed** per full suite, and **14 modules compiled and loaded** per
 module check. A failed test or module load exits nonzero.
 The module checker compiles and executes all supplied files with KOReader stubs;
 the shell glob includes every current plugin Lua module, including `_meta.lua`.
@@ -106,7 +106,7 @@ against corrected behavior, not tests expecting the original bugs.
 | 8. Missing sidecar/read-only storage | `storage_spec.lua`: `main sidecar selection creates directories and falls back only for a new database`, legacy reads/corrupt fallback refusal, existing database failure cannot silently switch sidecar, series path candidate isolation. Real platform placement remains a device check. |
 | 9. Unchecked series deletion/queued saves/mislabeled rename | `series_spec.lua`: deletion source/destination/backup/primary/recovery failures, active deletion validation and queued-save invalidation, same-display-name path identity, `series options accurately label switching rather than renaming`. |
 | 10. Legacy rating/collection normalization and own-name aliases | `model_spec.lua`: legacy metadata preservation, ratings including nonfinite inputs, malformed collections, own primary/alias collisions and valid alias editing. |
-| 11. No tests/CI, monolithic untestable logic | Five suites exercise real focused `model.lua`/`storage.lua` helpers plus `main.lua`; native dual-runtime CI; all-module compile/load checker. No broad framework rewrite or runtime test dependencies. |
+| 11. No tests/CI, monolithic untestable logic | Five suites exercise production model/storage and UI/action modules; native dual-runtime CI; all-module compile/load checker. No broad framework rewrite or runtime test dependencies. |
 | 12. Incorrect README/checklist/highlight/storage/navigation/license | `ui_spec.lua`: immediate highlight/default character/no anchor, known alias, ambiguity chooser, explicit relationship target action; storage/series tests above anchor path claims. README, metadata and checklist reviewed against code and unchanged GPL-3.0 `LICENSE`; prose/license accuracy requires review, not only unit tests. |
 
 ## Coverage map: new requirements and cross-cutting guarantees
@@ -116,7 +116,7 @@ against corrected behavior, not tests expecting the original bugs.
 | New objects default to character | `UI highlight immediately creates a default character without storing an anchor`; model/add-character paths, explicit location/faction cases. |
 | One Nature tap cycles all types and preserves fields/links | `actions_spec.lua`: `nature cycles all types preserving identity metadata and relationships`, incoming legacy-identity/capture/ambiguity cases, failed save; `ui_spec.lua`: `UI Nature cycles in one tap and refreshes despite failed save`. |
 | Invert swaps endpoints and uses reciprocals for presets or literal custom labels | `actions_spec.lua`: inverse-preset deduplication and custom twins, metadata retention, stale/missing/ambiguous/self rejection and save failures; `ui_spec.lua`: pair-specific choices, incoming/outgoing labels, French labels and custom round trips. |
-| Merge picker same-type/sorted/confirmed; core rejects mismatch | `ui_spec.lua`: Merge picker filtering/sorting/confirmation and confirmation type recheck; `actions_spec.lua`: fusion rejects cross-type/missing/identical/duplicate IDs, every same-type pair. |
+| Merge picker same-type/sorted/confirmed; list and pickers share alias-aware rows | `ui_spec.lua`: Merge picker filtering/sorting/confirmation, confirmation type recheck, and `UI global, merge and relationship lists share alias rows and dispatch actions`; `actions_spec.lua`: fusion rejects cross-type/missing/identical/duplicate IDs, every same-type pair. |
 | Survivor ID/name/type; absorbed aliases, notes, max rating/role conflicts | `actions_spec.lua`: `fusion preserves survivor identity and combines aliases notes and conflicting metadata`, empty roles/all types, duplicate own aliases/notes, duplicate edge metadata. |
 | Redirect incoming/outgoing ID and legacy links; no silent graph loss | `actions_spec.lua`: cyclic/legacy/typed links, created vs pre-existing self-links, original-snapshot identity and ambiguous rejection; `series_spec.lua`: ID remap, orphan reservation and capture prevention. |
 | Dirty errors, no only-copy deletion, legacy arrays/IDs still readable | Storage/series fault tests, real backup repair, protected callback tests, model normalization/ID migration and `all object actions propagate save errors retain dirty edits and suppress success callbacks`. |
