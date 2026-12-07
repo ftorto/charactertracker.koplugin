@@ -26,13 +26,13 @@ luajit tests/check_modules.lua charactertracker.koplugin/*.lua
 git diff --check
 ```
 
-Expect **0 failed** per full suite, and **14 modules compiled and loaded** per
+Expect **0 failed** per full suite, and **16 modules compiled and loaded** per
 module check. A failed test or module load exits nonzero.
 The module checker compiles and executes all supplied files with KOReader stubs;
 the shell glob includes every current plugin Lua module, including `_meta.lua`.
 This verifies syntax/load-time dependencies, not native KOReader rendering.
 
-Select a suite by appending `model`, `storage`, `series`, `actions` or `ui`:
+Select a suite by appending `model`, `storage`, `series`, `actions`, `ui` or `page_links`:
 
 ```sh
 lua5.1 tests/run.lua storage
@@ -76,6 +76,49 @@ not a plugin dependency, and embedded-engine results are not standalone-CLI or
 device results. CI deliberately uses native interpreters, not Lupa.
 
 ## Isolation and limits
+
+### EPUB overlay coverage and native evidence
+
+`page_links_spec.lua` covers split text nodes and rendered block boundaries,
+accents/casefold, word and viewport boundaries, repetitions, overlapping names,
+all object types and ambiguous aliases. It also exercises cancellable scheduling,
+bounded caching, scrolling/reflow invalidation, reused IDs after dataset changes,
+actual ambiguity-picker filtering, painting, taps, link/selection priority,
+unsupported formats/APIs, disabling and closing. `ui_spec.lua` verifies per-book
+defaults/persistence and the ReaderUI lifecycle hooks.
+
+On 2026-12-07, the production scanner was additionally run through an adapter
+against the official KOReader v2026.07.1 desktop CRengine and real utf8proc.
+Eight generated EPUB cases verified inline spans, CSS inline paragraphs, hidden
+text and inline boxes versus separate paragraphs, CSS blocks, visible `br` and
+identical blocks. A Unicode EPUB matched composed/decomposed Élo, Greek and
+Cyrillic names. A long EPUB exercised opening, forward/back navigation, two
+columns and scroll at position 1234: 22, 22, 22, 44 and 24 visible occurrences,
+respectively. Observed scanner CPU totals were about 7–17 ms on this desktop,
+with 31–62 slices (maximum observed slice below 1 ms). These are synthetic fixture
+measurements, not navigation latency, physical-device results or guarantees.
+The native adapter provided geometry and text traversal, not the full reader UI.
+Three more fixtures verified that inline prefix/suffix letters prevent a partial
+name match, while adjacent paragraphs are valid word boundaries.
+
+Before relying on this on a device, use disposable book data and record the
+KOReader version, device and results:
+
+- Open an EPUB with the setting off, then enable it in Display settings; check
+  persistence after closing/reopening and that other display options are unchanged.
+- Add primary names and aliases for all three types, including an ambiguous alias,
+  accents, repetitions and overlapping names; check underline alignment and chooser.
+- Check inline fragments, paragraph/CSS blocks, `br`, hidden text and viewport edges.
+- Navigate forward/back and jump rapidly; change font size, rotation, margins,
+  two-column layout and scroll mode; verify no stale or offscreen underlines.
+- Tap a linked name, an EPUB hyperlink and unlinked text; long-press/select text,
+  open menus and use existing highlights; confirm normal gesture priority.
+- Rename/delete/edit aliases and switch datasets that reuse IDs while work is
+  pending or a chooser is open; old objects must never open in the replacement base.
+- Disable, suspend and close during scanning; verify no delayed repaint or callbacks.
+- Compare page-opening and page-turn timing with the option off/on, cold/warm cache
+  and a large database. Check delayed underline appearance separately from page
+  navigation; report observations, not a claim of zero impact.
 
 The runner loads real plugin Lua modules. `support.lua` stubs only KOReader
 dependencies, widgets, scheduler and Unicode adapter. `json_fixture.lua` is a

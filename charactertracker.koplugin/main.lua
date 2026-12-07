@@ -161,6 +161,7 @@ local DISPLAY_OPTIONS = {
     { key = "role", label = _("Role") },
     { key = "notes", label = _("Notes") },
     { key = "relationships", label = _("Relationships") },
+    { key = "page_links", label = _("EPUB object links"), default = false },
 }
 
 --- Trim leading/trailing whitespace.
@@ -342,6 +343,8 @@ end
 function CharacterTracker:onReaderReady()
     self:loadDisplaySettings()
     self:loadData()
+    self.page_links = require("page_links").new(self)
+    self.page_links:attach()
     -- Register our button in the highlight dialog
     if self.ui.highlight then
         self.ui.highlight:addToHighlightDialog("charactertracker_assign", function(this)
@@ -359,12 +362,26 @@ function CharacterTracker:onReaderReady()
 end
 
 function CharacterTracker:onCloseDocument()
+    if self.page_links then self.page_links:close() end
     self:saveData()
+end
+
+function CharacterTracker:onPageUpdate()
+    if self.page_links then self.page_links:pageChanged() end
+end
+
+function CharacterTracker:onPosUpdate()
+    if self.page_links then self.page_links:pageChanged() end
+end
+
+function CharacterTracker:onDocumentRerendered()
+    if self.page_links then self.page_links:resetLayout() end
 end
 
 -- Flush any pending edit when the device sleeps or KOReader quits, so the
 -- debounced save can never lose data.
 function CharacterTracker:onSuspend()
+    if self.page_links then self.page_links:pageChanged() end
     self:saveData()
 end
 
@@ -373,6 +390,7 @@ function CharacterTracker:onFlushSettings()
 end
 
 function CharacterTracker:onCloseWidget()
+    if self.page_links then self.page_links:close() end
     self:saveData()
 end
 
@@ -448,12 +466,16 @@ function CharacterTracker:loadDisplaySettings()
         and self.ui.doc_settings:readSetting("character_tracker_display_options")
     self.display_settings = {}
     for _i, option in ipairs(DISPLAY_OPTIONS) do
-        self.display_settings[option.key] = type(saved) ~= "table"
-            or saved[option.key] ~= false
+        if option.default == false then
+            self.display_settings[option.key] = type(saved) == "table" and saved[option.key] == true
+        else
+            self.display_settings[option.key] = type(saved) ~= "table" or saved[option.key] ~= false
+        end
     end
 end
 
 function CharacterTracker:isDisplayOptionVisible(key)
+    if key == "page_links" then return self.display_settings and self.display_settings[key] == true or false end
     return not self.display_settings or self.display_settings[key] ~= false
 end
 
@@ -484,6 +506,10 @@ function CharacterTracker:showDisplaySettings()
                     end
                     self.display_settings[key] = not self:isDisplayOptionVisible(key)
                     if not self:saveDisplaySettings() then return end
+                    if key == "page_links" and self.page_links then
+                        self.page_links:invalidate()
+                        UIManager:setDirty(self.ui.dialog or self.ui, "partial")
+                    end
                     self.character_list_cache = nil
                     self._list_dirty = true
                     self:refreshViews()
@@ -539,6 +565,10 @@ end
 --- Mark one or more derived caches as stale. Rebuilding is deferred to the
 --- next read (ensureIndexes), so a batch of edits costs one rebuild at most.
 function CharacterTracker:invalidateIndexes(kind)
+    if self.page_links then
+        self.page_links:invalidate()
+        if self.page_links:enabled() then UIManager:setDirty(self.ui.dialog or self.ui, "partial") end
+    end
     if kind == "names" then
         self._name_index_dirty = true
     elseif kind == "rels" then

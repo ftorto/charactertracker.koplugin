@@ -32,6 +32,45 @@ local function count(t)
     return n
 end
 
+test('EPUB links default off while existing display options retain their defaults', function()
+    local t = tracker({ entity('1', 'Alice') })
+    t.ui.doc_settings = { readSetting = function() return { notes = false } end }
+    t:loadDisplaySettings()
+    eq(t:isDisplayOptionVisible('page_links'), false)
+    eq(t:isDisplayOptionVisible('rating'), true)
+    eq(t:isDisplayOptionVisible('notes'), false)
+end)
+test('display menu persists EPUB link toggle and cancels pending overlay on disable', function()
+    local t = tracker({ entity('1', 'Alice') })
+    local saved, invalidations = nil, 0
+    t.ui.doc_settings = { readSetting = function() return { page_links = true } end,
+        saveSetting = function(_, key, value) saved = value end }
+    t.page_links = { invalidate = function() invalidations = invalidations + 1 end }
+    t:loadDisplaySettings(); eq(t:isDisplayOptionVisible('page_links'), true)
+    t:showDisplaySettings()
+    local toggle
+    for _, item in ipairs(menu().item_table) do
+        if item.text:find('EPUB object links', 1, true) then toggle = item.callback end
+    end
+    assert(toggle, 'EPUB links missing from display settings')
+    toggle(); eq(saved.page_links, false); eq(invalidations, 1)
+end)
+test('reader startup attaches links and page position reflow edits and closing invalidate them', function()
+    local fixture = require('page_links_fixture')
+    local t = fixture.tracker(fixture.document('Alice'))
+    t.loadData = function() end
+    t:onReaderReady()
+    assert(t.page_links, 'reader overlay absent')
+    eq(t.ui.view.view_modules.charactertracker_links, t.page_links)
+    t.page_links.result_key = 'old'; t:onPageUpdate(); eq(t.page_links.result_key, nil)
+    t.page_links.result_key = 'old'; t:onPosUpdate(); eq(t.page_links.result_key, nil)
+    local layout = t.page_links.layout
+    t:onDocumentRerendered(); assert(t.page_links.layout > layout)
+    local generation = t.page_links.generation
+    t:invalidateIndexes('names'); assert(t.page_links.generation > generation)
+    t:onCloseDocument(); eq(t.page_links.closed, true)
+end)
+
 test("UI presents directional presets after choosing any target type", function()
     local cases = {
         { "character", "character", "Parent of", "parent of" },
