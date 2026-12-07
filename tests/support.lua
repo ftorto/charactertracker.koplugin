@@ -60,7 +60,8 @@ package.preload["ui/widget/buttontable"] = function()
     return buttons
 end
 package.preload.device = function()
-    return { screen = { getWidth = function() return 600 end, getHeight = function() return 800 end,
+    return { isTouchDevice = function() return true end,
+        screen = { getWidth = function() return 600 end, getHeight = function() return 800 end,
         getSize = function() return { w = 600, h = 800 } end } }
 end
 package.preload.datastorage = function() return { getDataDir = function() return "/unused" end } end

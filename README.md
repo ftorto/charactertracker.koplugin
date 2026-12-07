@@ -33,8 +33,42 @@ target runtimes. See [testing and device limits](tests/README.md).
   types can share a name; ambiguous same-type matches are not silently merged.
 
 Selected text is used as a name only: the plugin does **not** create a persistent
-highlight/position anchor, link notes to a passage, index book text, automatically
-underline names, or provide jump-to-passage navigation.
+highlight/position anchor, link notes to a passage, index the whole book, or
+provide jump-to-passage navigation.
+
+## EPUB object links (3.1.0)
+
+Enable **Tools → Character Tracker → Display settings → EPUB object links**
+to underline visible names and aliases of characters, locations and factions.
+This per-book option is **off by default**, alongside the existing field display
+settings. Tap an underlined name to open its sheet; if several objects share it,
+a typed chooser offers only those candidates. The longest overlapping name wins,
+and later occurrences remain linked. Comparison uses KOReader's Unicode casefold
+with combining accents and normalized whitespace, without partial-word matches.
+
+This is a temporary ReaderView overlay for reflowable **EPUB** documents, not
+an EPUB edit, annotation or persistent link. Existing hyperlinks and selection
+take priority; unmatched taps, long presses and navigation retain their normal
+behavior. Names split across inline markup can match, but visible paragraph,
+CSS block and line-break boundaries are not joined. Names must be fully present
+in the displayed view. Unsupported APIs and failed extraction leave it unlinked
+rather than guessing.
+
+Work starts after the initial page paint, in cancellable slices. The name index
+is kept in memory, node text is read once per scan, and up to eight views are
+cached. Page/position changes, reflow, database edits or switching datasets discard
+stale results; disabling or closing cancels scheduled work. No extraction runs
+while ReaderView reports active scrolling. Underlines may appear after a short
+delay; indexing a large database can take longer.
+
+Safety limits skip a view rather than publishing incomplete results: at most
+12,000 traversal positions, 64 KiB per text node, 20,000 indexed names/aliases,
+and 512 UTF-8 bytes per normalized name. Extremely large or unusual documents
+may therefore have no links. The slice target is 2 ms of Lua CPU work, not a
+hard deadline on native calls or allocations. Navigation cost is not guaranteed
+to be zero. Desktop CRengine compatibility and regression tests are described in
+[tests/README.md](tests/README.md); physical-device rendering, gestures and
+performance remain unverified.
 
 ## Object sheets
 
