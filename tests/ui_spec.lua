@@ -142,6 +142,34 @@ test("UI translates presets to French without translating custom text", function
     assert(ok, err)
 end)
 
+test("UI known preset is reciprocal between characters and preserves custom known labels", function()
+    local gettext = require("gettext")
+    gettext.current_lang = "fr_FR"
+    local ok, err = pcall(function()
+        local a, b = entity("a", "Alice"), entity("b", "Bob")
+        local t = tracker({ a, b })
+        t:showRelationshipTypePicker(a, b); button(last(), "Connaît")()
+        eq(a.relationships[1].type, "known")
+        eq(t:showRelationshipManager(a).menu.item_table[1].text, "→ Connaît ... Bob")
+        eq(t:showRelationshipManager(b).menu.item_table[1].text, "← Connaît ... Alice")
+        assert(t:invertRelationship(a, 1))
+        eq(b.relationships[1].type, "known")
+        eq(t:showRelationshipManager(a).menu.item_table[1].text, "← Connaît ... Bob")
+        t:addRelationship(a, b, "known", nil, true)
+        t:migrateData(true)
+        eq(t:showRelationshipManager(a).menu.item_table[2].text, "→ known ... Bob")
+    end)
+    gettext.current_lang = "C"
+    assert(ok, err)
+end)
+
+test("UI known preset uses English label by default", function()
+    local a, b = entity("a", "Alice"), entity("b", "Bob")
+    local t = tracker({ a, b })
+    t:showRelationshipTypePicker(a, b); button(last(), "Known")()
+    eq(t:showRelationshipManager(b).menu.item_table[1].text, "← Known ... Alice")
+end)
+
 test("UI adding an object rejects capture without partially pinning legacy links", function()
     local a, b = entity("a", "Alice"), entity("b", "Source")
     b.relationships = { { target = "Alice", type = "known" },
@@ -499,6 +527,7 @@ test("UI detail relationship heading counts incoming and outgoing links like not
     t:showCharacterDetail(a)
     assert(last().text:find("Relationships (2)\n", 1, true))
     assert(last().text:find("Notes (1)\n", 1, true))
+    assert(last().text:find("Notes (1)", 1, true) < last().text:find("Relationships (2)", 1, true))
     for _, object in ipairs({ b, c }) do
         t:showCharacterDetail(object)
         assert(last().text:find("Relationships (1)\n", 1, true))
@@ -508,6 +537,14 @@ test("UI detail relationship heading counts incoming and outgoing links like not
     t.display_settings = { relationships = false }
     t:showCharacterDetail(a)
     assert(not last().text:find("Relationships", 1, true))
+end)
+
+test("UI relationship manager displays direction then label and opposite object", function()
+    local a, b = entity("a", "Alice"), entity("b", "Bob")
+    local t = tracker({ a, b })
+    t:addRelationship(a, b, "parent of", nil, false)
+    eq(t:showRelationshipManager(a).menu.item_table[1].text, "→ Parent of ... Bob")
+    eq(t:showRelationshipManager(b).menu.item_table[1].text, "← Child of ... Alice")
 end)
 
 test("UI detail relationships group factions characters and locations alphabetically", function()
@@ -823,7 +860,7 @@ test("UI relationship rows open the other endpoint from either direction", funct
         t:showRelationshipManager(case.object)
         menu().item_table[1].callback()
         local actions = last()
-        eq(actions.title, "A → B (located)")
+        eq(actions.title, "A ... located ... B")
         button(actions, case.open)()
         eq(last().title, case.title); assert(last().text)
     end

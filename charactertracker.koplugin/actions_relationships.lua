@@ -74,7 +74,7 @@ return {
             return self:showObjectMenu(character, _("Relationships - %1"), function(current)
                 local items = {}
                 local rows = self:relationshipRows(current, function(row)
-                    return (row.incoming and "← " or "→ ") .. row.display_name .. " (" .. row.label .. ")"
+                    return (row.incoming and "← " or "→ ") .. row.label .. " ... " .. row.display_name
                 end)
                 for _, row in ipairs(rows) do
                     local row_data = row
@@ -113,7 +113,7 @@ return {
             -- Navigation uses the opposite endpoint; edits still use the stored source.
             local open_target = viewed_object == target and character or target
 
-            return showButtonDialog(T(_("%1 → %2 (%3)"), character.name, target_name, label), function(close)
+            return showButtonDialog(T(_("%1 ... %2 ... %3"), character.name, label, target_name), function(close)
                 local buttons = {}
                 if target then
                     buttons[#buttons + 1] = {

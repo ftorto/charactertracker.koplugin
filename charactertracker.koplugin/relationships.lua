@@ -9,7 +9,7 @@ local inverses = {
     ["sibling of"] = "sibling of", ["lover of"] = "lover of",
     ["boss of"] = "works for", ["works for"] = "boss of",
     ["mentor of"] = "student of", ["student of"] = "mentor of",
-    ally = "ally", enemy = "enemy", friend = "friend",
+    ally = "ally", enemy = "enemy", friend = "friend", known = "known",
     ["member of"] = "has member", ["has member"] = "member of",
     from = "origin of", ["origin of"] = "from", ["lives in"] = "home to", ["home to"] = "lives in",
     ["part of"] = "contains", contains = "part of", ["based in"] = "base of", ["base of"] = "based in",
@@ -17,7 +17,7 @@ local inverses = {
 
 local pair_types = {
     ["character:character"] = { "family", "parent of", "child of", "ancestor of", "descendant of",
-        "sibling of", "lover of", "boss of", "works for", "mentor of", "student of", "ally", "enemy", "friend" },
+        "sibling of", "lover of", "boss of", "works for", "mentor of", "student of", "ally", "enemy", "friend", "known" },
     ["character:faction"] = { "member of", "ally", "enemy" },
     ["faction:character"] = { "has member", "ally", "enemy" },
     ["character:location"] = { "from", "lives in" },

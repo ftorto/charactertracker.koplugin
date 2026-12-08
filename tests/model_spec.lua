@@ -2,6 +2,20 @@ local s = require("support")
 local test, eq, entity = s.test, s.eq, s.entity
 local Relationships = require("relationships")
 
+test("known preset is limited to characters and legacy known stays custom", function()
+    local function contains(values, wanted)
+        for _, value in ipairs(values) do if value == wanted then return true end end
+        return false
+    end
+    assert(contains(Relationships.presets("character", "character"), "known"))
+    assert(not contains(Relationships.presets("character", "location"), "known"))
+    assert(not contains(Relationships.presets("character", "faction"), "known"))
+    eq(Relationships.inverse("known", false), "known")
+    local legacy = { target = "Bob", type = "known" }
+    Relationships.migrate(legacy, "character", "character")
+    eq(legacy.type, "known"); eq(Relationships.isCustom(legacy), true)
+end)
+
 test("relationship edge helpers compare endpoints types and custom state", function()
     local edge = { target_id = "b", type = "ally" }
     Relationships.mark(edge, false)

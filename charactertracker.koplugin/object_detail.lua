@@ -27,6 +27,18 @@ return {
                 parts[#parts + 1] = "  aka: " .. table.concat(character.aliases, ", ") .. "\n"
             end
 
+            if self:isDisplayOptionVisible("notes") then
+                if character.notes and #character.notes > 0 then
+                    parts[#parts + 1] = sep .. "\n"
+                    parts[#parts + 1] = "  " .. _("Notes") .. " (" .. #character.notes .. ")\n"
+                    for _i, note in ipairs(character.notes) do
+                        parts[#parts + 1] = "  ◆ " .. getNoteText(note) .. "\n"
+                    end
+                else
+                    parts[#parts + 1] = "\n  " .. _("No notes yet.") .. "\n"
+                end
+            end
+
             if self:isDisplayOptionVisible("relationships") then
                 local outgoing = character.relationships or {}
                 local incoming = self:getIncomingRelationships(character)
@@ -41,18 +53,6 @@ return {
                     for _i, row in ipairs(rows) do
                         parts[#parts + 1] = row.text
                     end
-                end
-            end
-
-            if self:isDisplayOptionVisible("notes") then
-                if character.notes and #character.notes > 0 then
-                    parts[#parts + 1] = sep .. "\n"
-                    parts[#parts + 1] = "  " .. _("Notes") .. " (" .. #character.notes .. ")\n"
-                    for _i, note in ipairs(character.notes) do
-                        parts[#parts + 1] = "  ◆ " .. getNoteText(note) .. "\n"
-                    end
-                else
-                    parts[#parts + 1] = "\n  " .. _("No notes yet.") .. "\n"
                 end
             end
 
