@@ -51,7 +51,7 @@ test("fusion preserves survivor identity and combines aliases notes and conflict
 end)
 
 test("fusion fills empty roles and supports every same-type pair", function()
-    for _, kind in ipairs({ "character", "location", "faction" }) do
+    for _, kind in ipairs({ "character", "location", "faction", "item" }) do
         local a, b = entity("a", "A", kind), entity("b", "B", kind)
         b.role = "leader"
         local result = assert(Model.merge({ a, b }, "a", "b"))
@@ -171,14 +171,14 @@ test("nature cycles all types preserving identity metadata and relationships", f
     a.notes = { "note" }; a.role = "leader"; a.rating = 4
     a.relationships = { { target_id = "b", type = "ally" } }
     local tracker = actionTracker({ a, b }); local callbacks = 0
-    for _, kind in ipairs({ "location", "faction", "character" }) do
+    for _, kind in ipairs({ "location", "faction", "item", "character" }) do
         eq(tracker:cycleEntityType(a, function(object) eq(object, a); callbacks = callbacks + 1 end), true)
         eq(a.entity_type, kind); eq(tracker.saved[1].entity_type, kind)
         eq(a.id, "a"); eq(a.name, "A"); eq(a.notes[1], "note")
         eq(a.rating, 4); eq(a.role, "leader"); eq(a.relationships[1].target_id, "b")
         eq(tracker._dirty, false)
     end
-    eq(callbacks, 3); eq(tracker:cycleEntityType(Model.copy(a)), nil)
+    eq(callbacks, 4); eq(tracker:cycleEntityType(Model.copy(a)), nil)
     tracker._load_error = "blocked"; eq(tracker:cycleEntityType(a), nil)
     eq(a.entity_type, "character")
 end)
@@ -189,7 +189,7 @@ test("nature preserves incoming typed legacy identity across the complete cycle"
     b.relationships = { edge }
     local tracker = actionTracker({ a, b })
     eq(tracker:resolveRelationshipTarget(edge), a)
-    for _, kind in ipairs({ "location", "faction", "character" }) do
+    for _, kind in ipairs({ "location", "faction", "item", "character" }) do
         eq(tracker:cycleEntityType(a), true)
         tracker:ensureIndexes()
         eq(tracker:resolveRelationshipTarget(edge), a)

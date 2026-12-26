@@ -106,7 +106,7 @@ KOReader version, device and results:
 
 - Open an EPUB with the setting off, then enable it in Display settings; check
   persistence after closing/reopening and that other display options are unchanged.
-- Add primary names and aliases for all three types, including an ambiguous alias,
+- Add primary names and aliases for all four types, including an ambiguous alias,
   accents, repetitions and overlapping names; check underline alignment and chooser.
 - Check inline fragments, paragraph/CSS blocks, `br`, hidden text and viewport edges.
 - Navigate forward/back and jump rapidly; change font size, rotation, margins,
@@ -156,7 +156,7 @@ against corrected behavior, not tests expecting the original bugs.
 
 | Requirement | Tests |
 | --- | --- |
-| New objects default to character | `UI highlight immediately creates a default character without storing an anchor`; model/add-character paths, explicit location/faction cases. |
+| New objects default to character | `UI highlight immediately creates a default character without storing an anchor`; model/add-character paths, explicit location/faction/item cases. |
 | One Nature tap cycles all types and preserves fields/links | `actions_spec.lua`: `nature cycles all types preserving identity metadata and relationships`, incoming legacy-identity/capture/ambiguity cases, failed save; `ui_spec.lua`: `UI Nature cycles in one tap and refreshes despite failed save`. |
 | Invert swaps endpoints and uses reciprocals for presets or literal custom labels | `actions_spec.lua`: inverse-preset deduplication and custom twins, metadata retention, stale/missing/ambiguous/self rejection and save failures; `ui_spec.lua`: pair-specific choices, incoming/outgoing labels, French labels and custom round trips. |
 | Merge picker same-type/sorted/confirmed; list and pickers share alias-aware rows | `ui_spec.lua`: Merge picker filtering/sorting/confirmation, confirmation type recheck, and `UI global, merge and relationship lists share alias rows and dispatch actions`; `actions_spec.lua`: fusion rejects cross-type/missing/identical/duplicate IDs, every same-type pair. |
@@ -193,7 +193,7 @@ not your reading library. Record KOReader version, device, filesystem, sidecar
 setting and results. Back up fixture primaries, backups and book settings first.
 
 - [ ] Install only the plugin folder; open a fixture book; restart and verify
-  object persistence. Exercise character/location/faction creation, optional
+  object persistence. Exercise character/location/faction/item creation, optional
   notes, aliases, ratings, roles, renames and all display toggles.
 - [ ] Select an unknown name: immediate character sheet, no confirmation or
   passage anchor. Try a unique alias and same-name multi-type ambiguity chooser.
@@ -201,7 +201,7 @@ setting and results. Back up fixture primaries, backups and book settings first.
   labels. Check keyboard, touch selection, scrolling, focus, back/close controls,
   refresh scroll position and e-ink repainting/ghosting.
 - [ ] Keep list/sheet/managers open while renaming/rating/changing Nature. Check
-  the one-tap three-type cycle, sorting and live labels, then delete an object
+  the one-tap four-type cycle, sorting and live labels, then delete an object
   and verify no stale row reopens it. Reopen/close managers repeatedly.
 - [ ] Invert outgoing and incoming, same-/cross-type and custom-label links.
   Check label unchanged, reverse deduplication and explicit Open target action.

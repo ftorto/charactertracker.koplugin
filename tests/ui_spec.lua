@@ -82,13 +82,20 @@ test("UI presents directional presets after choosing any target type", function(
         { "faction", "character", "Has member", "has member" },
         { "faction", "location", "Based in", "based in" },
         { "faction", "faction", "Contains", "contains" },
+        { "item", "character", "Owned by", "owned by" },
+        { "character", "item", "Owns", "owns" },
+        { "item", "location", "Stored in", "stored in" },
+        { "location", "item", "Stores", "stores" },
+        { "item", "faction", "Used by", "used by" },
+        { "faction", "item", "Uses", "uses" },
+        { "item", "item", "Paired with", "paired with" },
     }
+    local tab_index = { character = 1, location = 2, faction = 3, item = 4 }
     for _, case in ipairs(cases) do
         local a, b = entity("a", "A", case[1]), entity("b", "B", case[2])
         local t = tracker({ a, b })
         local picker = t:showAddRelationshipPicker(a)
-        local tab = case[2] == "character" and 1 or case[2] == "location" and 2 or 3
-        picker.tabs.buttons[1][tab].callback()
+        picker.tabs.buttons[1][tab_index[case[2]]].callback()
         eq(picker.menu.item_table[1].text, "B ★")
         picker.menu.item_table[1].callback()
         eq(#a.relationships, 0)
@@ -220,39 +227,42 @@ test("UI adding a namesake rejects changing an ambiguous legacy candidate set", 
 end)
 
 -- Missing registry notifications leave already-open real lists/sheets stale.
-test("UI object list has three text tabs with sorted type-only rows", function()
+test("UI object list has four text tabs with sorted type-only rows", function()
     local a, z = entity("a", "Alpha"), entity("z", "Zulu")
-    local l, f = entity("l", "Castle", "location"), entity("f", "Guild", "faction")
-    local t = tracker({ z, f, l, a })
+    local l, f, i = entity("l", "Castle", "location"), entity("f", "Guild", "faction"), entity("i", "Blade", "item")
+    local t = tracker({ z, f, l, a, i })
     local handle = t:showCharacterList()
     local tabs = handle.tabs.buttons[1]
-    eq(#tabs, 3)
+    eq(#tabs, 4)
     eq(tabs[1].text, "Characters"); eq(tabs[2].text, "Locations"); eq(tabs[3].text, "Factions")
+    eq(tabs[4].text, "Items")
     eq(handle.menu.custom_title_bar[2], handle.tabs)
     assert(handle.menu.custom_title_bar:getHeight() >= handle.tabs:getSize().h)
-    eq(#handle.menu.custom_title_bar:generateVerticalLayout(), 3)
+    eq(#handle.menu.custom_title_bar:generateVerticalLayout(), 4)
     eq(#handle.menu.item_table, 2)
     eq(handle.menu.item_table[1].character, a); eq(handle.menu.item_table[2].character, z)
-    for i, object in ipairs({ a, l, f }) do
+    for i, object in ipairs({ a, l, f, i }) do
         tabs[i].callback()
         eq(tabs[i].enabled_func(), false)
         if i > 1 then eq(#handle.menu.item_table, 1); eq(handle.menu.item_table[1].character, object) end
     end
-    handle.menu.item_table[1].callback(); eq(last().title, "Guild (Faction)")
+    handle.menu.item_table[1].callback(); eq(last().title, "Blade (Item)")
+    tabs[3].callback(); handle.menu.item_table[1].callback(); eq(last().title, "Guild (Faction)")
     tabs[1].callback(); eq(#handle.menu.item_table, 2)
-    eq(#t.characters, 4)
+    eq(#t.characters, 5)
 end)
 
 test("UI main list interleaves aliases with names and opens their owning object", function()
     local a, z = entity("a", "Alpha"), entity("z", "Zulu")
-    local l, f = entity("l", "Castle", "location"), entity("f", "Guild", "faction")
-    z.aliases = { "beta", "Aaron" }; l.aliases = { "Abbey" }; f.aliases = { "Order" }
-    local t = tracker({ z, f, l, a })
+    local l, f, i = entity("l", "Castle", "location"), entity("f", "Guild", "faction"), entity("i", "Blade", "item")
+    z.aliases = { "beta", "Aaron" }; l.aliases = { "Abbey" }; f.aliases = { "Order" }; i.aliases = { "Sword" }
+    local t = tracker({ z, f, l, a, i })
     local handle = t:showCharacterList()
     local cases = {
         { names = { "Aaron", "Alpha ★", "beta", "Zulu ★" }, objects = { z, a, z, z }, label = "Character" },
         { names = { "Abbey", "Castle ★" }, objects = { l, l }, label = "Location" },
         { names = { "Guild ★", "Order" }, objects = { f, f }, label = "Faction" },
+        { names = { "Blade ★", "Sword" }, objects = { i, i }, label = "Item" },
     }
     for tab, case in ipairs(cases) do
         handle.tabs.buttons[1][tab].callback()
@@ -267,7 +277,7 @@ test("UI main list interleaves aliases with names and opens their owning object"
             row.callback(); eq(last().title, object.name .. " (" .. case.label .. ")")
         end
     end
-    eq(#t.characters, 4)
+    eq(#t.characters, 5)
 end)
 
 test("UI main list keeps names on the left and metadata on the right", function()
@@ -350,6 +360,7 @@ test("UI empty object tabs stay selectable and refresh after additions", functio
         eq(handle.menu.item_table[1].callback, nil)
         assert(handle.menu.item_table[1].text:find("No ", 1, true))
     end
+    handle.tabs.buttons[1][3].callback()
     t:addEntity("Guild", nil, "faction")
     eq(handle.menu.item_table[1].character.name, "Guild")
     handle.close()
@@ -627,15 +638,15 @@ test("UI Nature cycles in one tap and refreshes despite failed save", function()
     local t = tracker({ a }, true)
     local handle = t:showCharacterList(); local list = menu()
     t:showCharacterDetail(a); local sheet = last()
-    for _, kind in ipairs({ "location", "faction", "character" }) do
+    local tab_index = { character = 1, location = 2, faction = 3, item = 4 }
+    local labels = { character = "Character", location = "Location", faction = "Faction", item = "Item" }
+    for _, kind in ipairs({ "location", "faction", "item", "character" }) do
         button(sheet, "Nature")()
         eq(a.entity_type, kind)
         eq(list.item_table[1].character, nil)
-        local tab_index = kind == "location" and 2 or kind == "faction" and 3 or 1
-        handle.tabs.buttons[1][tab_index].callback()
+        handle.tabs.buttons[1][tab_index[kind]].callback()
         eq(list.item_table[1].character.entity_type, kind)
-        local label = kind == "location" and "Location" or kind == "faction" and "Faction" or "Character"
-        eq(sheet.title, "Alpha (" .. label .. ")")
+        eq(sheet.title, "Alpha (" .. labels[kind] .. ")")
         eq(list.item_table[1].mandatory, nil)
         eq(list.item_table[1].shortcut, nil)
     end

@@ -186,11 +186,13 @@ test('names aliases and all object types share an ambiguity-preserving index', f
     local a = support.entity('1', 'Alice'); a.aliases = { 'Ali' }
     local b = support.entity('2', 'Town', 'location'); b.aliases = { 'Ali' }
     local c = support.entity('3', 'Guild', 'faction')
-    local results = fixture.scan(fixture.document('Ali Town Guild'), { a, b, c })
-    eq(#results, 3)
+    local d = support.entity('4', 'Blade', 'item')
+    local results = fixture.scan(fixture.document('Ali Town Guild Blade'), { a, b, c, d })
+    eq(#results, 4)
     eq(#results[1].ids, 2)
     eq(results[2].ids[1], '2')
     eq(results[3].ids[1], '3')
+    eq(results[4].ids[1], '4')
 end)
 test('Unicode casefold and decomposed accents keep exact original character offsets', function()
     local results = fixture.scan(fixture.document('E\204\129lo ÉLO Σ Ж'), {

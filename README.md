@@ -1,7 +1,8 @@
 # Character Tracker — KOReader Plugin
 
-Track characters, locations, factions, aliases, notes and directed relationships
-while reading, per book or across a series. Uses native KOReader menus and sheets.
+Track characters, locations, factions, items, aliases, notes and directed
+relationships while reading, per book or across a series. Uses native KOReader
+menus and sheets.
 
 ## Installation
 
@@ -23,11 +24,11 @@ target runtimes. See [testing and device limits](tests/README.md).
   its sheet; there is no name-confirmation or initial-note dialog on this path.
   A unique existing name/alias opens its object; ambiguous matches show a typed
   chooser rather than selecting arbitrarily. Highlight lookup includes all types.
-- Alternatively, use **Tools → Character Tracker → Add character**, **Add location**
-  or **Add faction** to enter a name and optional note. The default type is
-  `character`; the other two commands explicitly choose another type.
-- **Object list** opens three text tabs: **Characters**, **Locations** and
-  **Factions**, with Characters selected each time the list opens. Each tab keeps
+- Alternatively, use **Tools → Character Tracker → Add character**, **Add location**,
+  **Add faction** or **Add item** to enter a name and optional note. The default
+  type is `character`; the other commands explicitly choose another type.
+- **Object list** opens four text tabs: **Characters**, **Locations**, **Factions**
+  and **Items**, with Characters selected each time the list opens. Each tab keeps
   the usual sorting; empty tabs remain accessible. Tap an object for its sheet.
   Names and aliases use KOReader's Unicode-aware lowercase comparison. Different
   types can share a name; ambiguous same-type matches are not silently merged.
@@ -39,7 +40,7 @@ provide jump-to-passage navigation.
 ## EPUB object links (3.1.0)
 
 Enable **Tools → Character Tracker → Display settings → EPUB object links**
-to underline visible names and aliases of characters, locations and factions.
+to underline visible names and aliases of characters, locations, factions and items.
 This per-book option is **off by default**, alongside the existing field display
 settings. Tap an underlined name to open its sheet; if several objects share it,
 a typed chooser offers only those candidates. The longest overlapping name wins,
@@ -77,8 +78,9 @@ Per-book **Display settings** hide fields without removing their data.
 Open lists and sheets refresh after changes; removed-object sheets close.
 
 - **Nature** changes the type in **one tap**, cycling
-  `character → location → faction → character`. IDs, names, notes, roles, ratings
-  and existing relationships are retained; changing type does not merge namesakes.
+  `character → location → faction → item → character`. IDs, names, notes, roles,
+  ratings and existing relationships are retained; changing type does not merge
+  namesakes.
 - **Merge** lists other objects **of the same type**, sorted by name, then asks
   for confirmation. The sheet's object survives with its **ID, primary name and
   type unchanged**. The absorbed primary name and aliases become deduplicated
@@ -93,7 +95,7 @@ Open lists and sheets refresh after changes; removed-object sheets close.
 ## Relationships and navigation
 
 Create predefined or custom directed links between any two different characters,
-locations or factions. Choose the target, then a relationship type. The available
+locations, factions or items. Choose the target, then a relationship type. The available
 presets depend on both endpoint types; **Custom…** accepts a literal label for
 every pair. French preset labels are available when KOReader is set to French.
 The manager and sheet distinguish outgoing (→) and incoming (←) links.
@@ -109,14 +111,22 @@ The manager and sheet distinguish outgoing (→) and incoming (←) links.
 | Faction → location | based in |
 | Location → faction | base of |
 | Location → location | part of, contains |
+| Item → character | owned by, used by, given by, wanted by, associated with |
+| Character → item | owns, uses, gave, seeks, associated with |
+| Item → location | stored in, found in, from |
+| Location → item | stores, found at, origin of |
+| Item → faction | owned by, used by |
+| Faction → item | owns, uses |
+| Item → item | part of, contains, paired with |
 
 An incoming predefined link shows the reciprocal: for example, `A → B (parent
 of)` appears as `B ← A (child of)` from B. **Invert** swaps endpoints and stores
 that reciprocal; it does not create a second edge just to show an incoming link.
 The reciprocal pairs are parent/child, ancestor/descendant, boss/works for,
 mentor/student, member/has member, from/origin, lives in/home to, part of/contains,
-and based in/base of. Family, sibling, lover, ally, enemy and friend are
-symmetric. A custom label stays exactly the same in both directions. An existing
+based in/base of, owned by/owns, used by/uses, given by/gave, wanted by/seeks,
+stored in/stores, found in/found at, and paired with/paired with. Family, sibling,
+lover, ally, enemy, friend and associated with are symmetric. A custom label stays exactly the same in both directions. An existing
 reverse edge of the same kind and reciprocal type is reused, preserving metadata.
 Tapping a manager row opens an **action dialog**, not a direct jump. Its title
 shows `source → target`; **Open '<target>'** opens the resolved target's sheet

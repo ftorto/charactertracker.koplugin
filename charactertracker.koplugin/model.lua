@@ -1,7 +1,7 @@
 -- Pure Lua 5.1 data helpers. No KOReader, filesystem or UI dependencies.
 local Relationships = require("relationships")
 local model = {}
-local entity_types = { character = true, location = true, faction = true }
+local entity_types = { character = true, location = true, faction = true, item = true }
 
 function model.copy(value, seen)
     if type(value) ~= "table" then return value end

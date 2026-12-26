@@ -29,7 +29,7 @@ return {
                 local target = self:resolveRelationshipTarget(rel)
                 local name = self:getRelationshipTargetName(rel)
                 local row = {
-                    order = target and RELATIONSHIP_ORDER[getEntityType(target)] or 4,
+                    order = target and RELATIONSHIP_ORDER[getEntityType(target)] or 5,
                     name = normalizeName(name),
                     incoming = false,
                     rel = rel,
@@ -47,7 +47,7 @@ return {
                 local source = self.character_by_id[rel.source_id]
                 local name = self:getRelationshipSourceName(rel)
                 local row = {
-                    order = source and RELATIONSHIP_ORDER[getEntityType(source)] or 4,
+                    order = source and RELATIONSHIP_ORDER[getEntityType(source)] or 5,
                     name = normalizeName(name),
                     incoming = true,
                     rel = rel,

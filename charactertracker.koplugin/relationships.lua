@@ -13,6 +13,10 @@ local inverses = {
     ["member of"] = "has member", ["has member"] = "member of",
     from = "origin of", ["origin of"] = "from", ["lives in"] = "home to", ["home to"] = "lives in",
     ["part of"] = "contains", contains = "part of", ["based in"] = "base of", ["base of"] = "based in",
+    ["owned by"] = "owns", owns = "owned by", ["used by"] = "uses", uses = "used by",
+    ["given by"] = "gave", gave = "given by", ["wanted by"] = "seeks", seeks = "wanted by",
+    ["associated with"] = "associated with", ["paired with"] = "paired with",
+    ["stored in"] = "stores", stores = "stored in", ["found in"] = "found at", ["found at"] = "found in",
 }
 
 local pair_types = {
@@ -26,6 +30,13 @@ local pair_types = {
     ["faction:location"] = { "based in" },
     ["location:faction"] = { "base of" },
     ["location:location"] = { "part of", "contains" },
+    ["item:character"] = { "owned by", "used by", "given by", "wanted by", "associated with" },
+    ["character:item"] = { "owns", "uses", "gave", "seeks", "associated with" },
+    ["item:location"] = { "stored in", "found in", "from" },
+    ["location:item"] = { "stores", "found at", "origin of" },
+    ["item:faction"] = { "owned by", "used by" },
+    ["faction:item"] = { "owns", "uses" },
+    ["item:item"] = { "part of", "contains", "paired with" },
 }
 
 function relationships.presets(source_type, target_type)

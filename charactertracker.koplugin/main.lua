@@ -69,6 +69,11 @@ local RELATIONSHIP_LABELS = {
     from = _("From"), ["origin of"] = _("Origin of"), ["lives in"] = _("Lives in"),
     ["home to"] = _("Home to"), ["part of"] = _("Part of"), contains = _("Contains"),
     ["based in"] = _("Based in"), ["base of"] = _("Base of"),
+    ["owned by"] = _("Owned by"), owns = _("Owns"), ["used by"] = _("Used by"), uses = _("Uses"),
+    ["given by"] = _("Given by"), gave = _("Gave"), ["wanted by"] = _("Wanted by"), seeks = _("Seeks"),
+    ["associated with"] = _("Associated with"), ["paired with"] = _("Paired with"),
+    ["stored in"] = _("Stored in"), stores = _("Stores"),
+    ["found in"] = _("Found in"), ["found at"] = _("Found at"),
 }
 
 -- Plugins cannot install strings into KOReader's central gettext catalog.
@@ -84,6 +89,11 @@ local FRENCH_RELATIONSHIP_LABELS = {
     from = "Originaire de", ["origin of"] = "Origine de", ["lives in"] = "Habite à",
     ["home to"] = "Lieu de résidence de", ["part of"] = "Fait partie de", contains = "Contient",
     ["based in"] = "Basé à", ["base of"] = "Base de",
+    ["owned by"] = "Possédé par", owns = "Possède", ["used by"] = "Utilisé par", uses = "Utilise",
+    ["given by"] = "Donné par", gave = "A donné", ["wanted by"] = "Recherché par", seeks = "Recherche",
+    ["associated with"] = "Associé à", ["paired with"] = "Associé à",
+    ["stored in"] = "Entreposé dans", stores = "Entrepose",
+    ["found in"] = "Trouvé dans", ["found at"] = "Lieu de découverte",
 }
 
 local function getRelationshipLabel(type_key, is_custom)
@@ -114,6 +124,11 @@ local ENTITY_CATALOG = {
         key = "faction", label = _("Faction"), plural = _("Factions"),
         empty = _("No factions tracked yet."), available = _("No factions available."),
         relationship_order = 1,
+    },
+    {
+        key = "item", label = _("Item"), plural = _("Items"),
+        empty = _("No items tracked yet."), available = _("No items available."),
+        relationship_order = 4,
     },
 }
 
@@ -1314,6 +1329,13 @@ function CharacterTracker:addToMainMenu(menu_items)
                 keep_menu_open = false,
                 callback = function()
                     self:showAddEntityDialog("faction")
+                end,
+            },
+            {
+                text = _("Add item"),
+                keep_menu_open = false,
+                callback = function()
+                    self:showAddEntityDialog("item")
                 end,
             },
             {
